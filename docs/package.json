@@ -24,7 +24,7 @@
     "thulite": "^3.0.3"
   },
   "devDependencies": {
-    "@changesets/changelog-github": "^1.0.1",
+    "@changesets/changelog-github": "^2.0.0",
     "@changesets/cli": "^3.0.3",
     "prettier": "^3.9.10",
     "vite": "^8.3.7"
