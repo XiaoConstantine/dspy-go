@@ -25,17 +25,21 @@ jobs:
           # Extract major, minor, patch
           IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST_TAG#v}"
 
-          # Check commit messages since last tag
-          COMMITS=$(git log $LATEST_TAG..HEAD --pretty=format:"%s")
-          if echo "$COMMITS" | grep -qE "^BREAKING CHANGE"; then
+          # Check commit messages since last tag. Conventional commit types
+          # may carry a scope, as in feat(adapters):, and a breaking change
+          # is marked with ! before the colon or a BREAKING CHANGE: footer.
+          SUBJECTS=$(git log "$LATEST_TAG..HEAD" --pretty=format:"%s")
+          MESSAGES=$(git log "$LATEST_TAG..HEAD" --pretty=format:"%B")
+          if echo "$SUBJECTS" | grep -qE '^[a-z]+(\([^)]*\))?!:' ||
+             echo "$MESSAGES" | grep -qE '^BREAKING[ -]CHANGE:'; then
             NEW_MAJOR=$((MAJOR + 1))
             NEW_MINOR=0
             NEW_PATCH=0
-          elif echo "$COMMITS" | grep -qE "^feat:"; then
+          elif echo "$SUBJECTS" | grep -qE '^feat(\([^)]*\))?:'; then
             NEW_MAJOR=$MAJOR
             NEW_MINOR=$((MINOR + 1))
             NEW_PATCH=0
-          elif echo "$COMMITS" | grep -qE "^fix:"; then
+          elif echo "$SUBJECTS" | grep -qE '^fix(\([^)]*\))?:'; then
             NEW_MAJOR=$MAJOR
             NEW_MINOR=$MINOR
             NEW_PATCH=$((PATCH + 1))
