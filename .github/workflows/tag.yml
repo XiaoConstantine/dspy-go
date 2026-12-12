@@ -32,8 +32,15 @@ jobs:
           MESSAGES=$(git log "$LATEST_TAG..HEAD" --pretty=format:"%B")
           if echo "$SUBJECTS" | grep -qE '^[a-z]+(\([^)]*\))?!:' ||
              echo "$MESSAGES" | grep -qE '^BREAKING[ -]CHANGE:'; then
-            NEW_MAJOR=$((MAJOR + 1))
-            NEW_MINOR=0
+            if [ "$MAJOR" -eq 0 ]; then
+              # Stay on v0: v1.0.0 is a release decision, so a breaking
+              # change bumps the minor version.
+              NEW_MAJOR=0
+              NEW_MINOR=$((MINOR + 1))
+            else
+              NEW_MAJOR=$((MAJOR + 1))
+              NEW_MINOR=0
+            fi
             NEW_PATCH=0
           elif echo "$SUBJECTS" | grep -qE '^feat(\([^)]*\))?:'; then
             NEW_MAJOR=$MAJOR
