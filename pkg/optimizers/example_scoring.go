@@ -187,6 +187,26 @@ func (s *serialScorer) Score(ctx context.Context, example core.Example, predicti
 	return s.scorer.Score(ctx, example, prediction)
 }
 
+// cloneForOptimization checks the first working copy before the optimizer
+// can change instructions, demonstrations, interceptors or teacher models.
+func cloneForOptimization(program core.Program, scope mutationScope) (core.Program, error) {
+	if len(program.Modules) > 0 && program.Forward != nil && !program.HasForwardFactory() {
+		return program, errors.New("program was built with core.NewProgram: its forward function keeps calling the original modules, so optimized instructions and demonstrations would have no effect; build it with core.NewProgramWithForwardFactory")
+	}
+	original := modulePointers(program, entireModuleTree)
+	clone := program.Clone()
+	mutable := modulePointers(clone, scope)
+	if scope == predictorLeaves && len(mutable) == 0 {
+		return program, errors.New("program has no Predict module to optimize; expose nested predictors with GetSubModules")
+	}
+	for module := range mutable {
+		if root, shared := original[module]; shared {
+			return program, fmt.Errorf("clone shares module %T under %q with the original program; clone mutable modules independently", module, root)
+		}
+	}
+	return clone, nil
+}
+
 // requireRebindableProgram rejects a program whose clones would still run the
 // original modules, because an optimizer's changes to them would never execute.
 func requireRebindableProgram(program core.Program) error {

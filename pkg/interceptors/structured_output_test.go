@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -257,7 +258,7 @@ func TestTransformJSONResult(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			output, err := transformJSONResult(tt.result, signature, tt.config)
+			output, err := schema.TransformJSONResult(tt.result, signature, tt.config.StrictSchema)
 
 			if tt.expectError {
 				assert.Error(t, err)

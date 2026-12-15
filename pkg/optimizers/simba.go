@@ -545,7 +545,8 @@ func (s *SIMBA) prepareCompile(ctx context.Context, scorer core.Scorer) (context
 }
 
 func (s *SIMBA) compileExamples(ctx context.Context, program core.Program, examples []core.Example, scorer core.Scorer) (core.Program, error) {
-	if err := requireRebindableProgram(program); err != nil {
+	bestProgram, err := cloneForOptimization(program, predictorLeaves)
+	if err != nil {
 		return program, err
 	}
 	ctx, span := core.StartSpan(ctx, "SIMBA.Compile")
@@ -570,7 +571,6 @@ func (s *SIMBA) compileExamples(ctx context.Context, program core.Program, examp
 	}
 
 	// Initialize with current program as best candidate
-	bestProgram := program.Clone()
 	initialScore, err := s.evaluateProgramOnExamples(ctx, bestProgram, examples, scorer)
 	if err != nil {
 		return program, err
@@ -879,28 +879,10 @@ func (s *SIMBA) proposeFromBucket(ctx context.Context, parent core.Program, mode
 	return s.perturbProgram(ctx, parent)
 }
 
-// simbaInstructionModules finds nested predictors without setting signatures on their
-// wrappers (ChainOfThought.SetSignature, for example, adds a rationale field).
-// Custom modules without Predict children are optimized through core.Module.
-func simbaInstructionModules(program core.Program) []core.Module {
-	var targets []core.Module
-	for _, module := range program.GetModules() {
-		predictors := demoPredictors(module)
-		if len(predictors) == 0 {
-			targets = append(targets, module)
-			continue
-		}
-		for _, predictor := range predictors {
-			targets = append(targets, predictor)
-		}
-	}
-	return targets
-}
-
 // perturbProgram creates a variation of the base program by modifying instructions.
 func (s *SIMBA) perturbProgram(ctx context.Context, baseProgram core.Program) (core.Program, error) {
 	variant := baseProgram.Clone()
-	modules := simbaInstructionModules(variant)
+	modules := instructionTargets(variant)
 	if len(modules) == 0 {
 		return variant, nil
 	}
@@ -948,7 +930,7 @@ func (s *SIMBA) generateRuleBasedCandidate(ctx context.Context, baseProgram core
 		return s.perturbProgram(ctx, baseProgram)
 	}
 	variant := baseProgram.Clone()
-	modules := simbaInstructionModules(variant)
+	modules := instructionTargets(variant)
 	if len(modules) == 0 {
 		return variant, nil
 	}

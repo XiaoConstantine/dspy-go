@@ -119,7 +119,7 @@ func main() {
 	)
 
 	// Create typed signature for the agent
-	typedSignature := core.NewTypedSignature[ReActInput, ReActOutput]().WithInstruction(`You are a self-improving research assistant with access to these tools:
+	signature := core.SignatureOf[ReActInput, ReActOutput]().WithInstruction(`You are a self-improving research assistant with access to these tools:
 - search: Search for information (use exact name: "search")
 - calculator: Perform mathematical calculations (use exact name: "calculator")
 
@@ -131,8 +131,6 @@ IMPORTANT: Be efficient! Complete tasks in as few steps as possible.
 When you cite learnings from past experiences, reference them by their ID (e.g., [L001] or [M001]).
 
 Use XML format for actions: <action><tool_name>toolname</tool_name><parameters>{"param": "value"}</parameters></action>`)
-
-	signature := typedSignature.ToLegacySignature()
 
 	// Initialize the agent with LLM and signature
 	if err := agent.Initialize(llm, signature); err != nil {

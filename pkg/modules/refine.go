@@ -8,6 +8,7 @@ import (
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/XiaoConstantine/dspy-go/pkg/logging"
 )
 
@@ -110,7 +111,7 @@ func (r *Refine) Process(ctx context.Context, inputs map[string]any, opts ...cor
 		attemptOpts := append(opts, core.WithGenerateOptions(core.WithTemperature(temperature)))
 
 		// Run the module with current temperature
-		attemptCtx, publishTrace := bufferPredictionTrace(ctx)
+		attemptCtx, publishTrace := predtrace.Child(ctx)
 		outputs, err := r.module.Process(attemptCtx, inputs, attemptOpts...)
 		if err != nil {
 			logger.Debug(ctx, "Attempt %d failed with error: %v", i+1, err)
@@ -234,7 +235,7 @@ func (r *Refine) SetLLM(llm core.LLM) {
 	r.module.SetLLM(llm)
 }
 
-// Clone creates a deep copy of the Refine module.
+// Clone copies the refinement configuration and clones the wrapped module.
 func (r *Refine) Clone() core.Module {
 	return &Refine{
 		BaseModule: *r.BaseModule.Clone().(*core.BaseModule),
@@ -323,7 +324,7 @@ func (of *OfferFeedback) SetLLM(llm core.LLM) {
 	of.predict.SetLLM(llm)
 }
 
-// Clone creates a deep copy of the OfferFeedback module.
+// Clone gives the copy its own feedback predictor.
 func (of *OfferFeedback) Clone() core.Module {
 	return &OfferFeedback{
 		BaseModule: *of.BaseModule.Clone().(*core.BaseModule),

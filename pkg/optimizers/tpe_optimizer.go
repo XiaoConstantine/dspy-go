@@ -388,10 +388,6 @@ func (t *TPEOptimizer) computeLikelihood(
 	return likelihood
 }
 
-func max(a, b int) int {
-	return utils.Max(a, b)
-}
-
 // cloneParams delegates to the utils.cloneParams function.
 func cloneParams(params map[string]any) map[string]any {
 	return utils.CloneParams(params)

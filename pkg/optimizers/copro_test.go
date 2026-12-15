@@ -477,9 +477,6 @@ func TestCOPROCompile_EmptyDataset(t *testing.T) {
 }
 
 func TestExtractPredictors(t *testing.T) {
-	copro := NewCOPRO(func(expected, actual map[string]any) float64 { return 1.0 })
-
-	// Test with Predict module
 	predictModule := modules.NewPredict(core.Signature{})
 	program := core.NewProgram(
 		map[string]core.Module{
@@ -489,7 +486,7 @@ func TestExtractPredictors(t *testing.T) {
 		nil,
 	)
 
-	predictors := copro.extractPredictors(program)
+	predictors := namedPredictors(program)
 
 	assert.Len(t, predictors, 1)
 	assert.Contains(t, predictors, "predictor")
@@ -1098,18 +1095,6 @@ func TestGenerateInitialCandidates_MoreThanTemplates(t *testing.T) {
 	}
 }
 
-func TestOptimizePredictor_EmptyDataset(t *testing.T) {
-	setupTestMockLLM(t) // Must be called before NewPredict to ensure it gets the mock LLM
-	// Test direct call to optimizePredictor with empty dataset
-	copro := NewCOPRO(func(expected, actual map[string]any) float64 { return 1.0 })
-	predictor := modules.NewPredict(core.Signature{})
-	ctx := context.Background()
-	err := copro.optimizePredictors(ctx, coproSinglePredictorProgram(predictor), []string{"predictor"}, nil, core.MetricScorer(copro.Metric))
-
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "no examples in dataset for optimization")
-}
-
 func TestOptimizePredictor_WithCurrentInstruction(t *testing.T) {
 	// Test optimizePredictor with current instruction to test baseline branch
 	copro := NewCOPRO(func(expected, actual map[string]any) float64 { return 0.9 })
@@ -1130,7 +1115,7 @@ func TestOptimizePredictor_WithCurrentInstruction(t *testing.T) {
 	dataset := createCOPROTestDataset()
 	ctx := context.Background()
 
-	err := copro.optimizePredictors(ctx, coproSinglePredictorProgram(predictor), []string{"predictor"}, core.MaterializeDataset(dataset), core.MetricScorer(copro.Metric))
+	_, err := copro.Compile(ctx, coproSinglePredictorProgram(predictor), dataset, copro.Metric)
 
 	assert.NoError(t, err)
 }
@@ -1155,7 +1140,7 @@ func TestOptimizePredictor_NoCurrentInstruction(t *testing.T) {
 	dataset := createCOPROTestDataset()
 	ctx := context.Background()
 
-	err := copro.optimizePredictors(ctx, coproSinglePredictorProgram(predictor), []string{"predictor"}, core.MaterializeDataset(dataset), core.MetricScorer(copro.Metric))
+	_, err := copro.Compile(ctx, coproSinglePredictorProgram(predictor), dataset, copro.Metric)
 
 	assert.NoError(t, err)
 }

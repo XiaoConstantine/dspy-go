@@ -181,7 +181,7 @@ func (m *MultiChainComparison) processCompletions(completions []map[string]any) 
 	return attempts, nil
 }
 
-// Clone creates a deep copy of the MultiChainComparison module.
+// Clone gives the copy its own comparison predictor.
 func (m *MultiChainComparison) Clone() core.Module {
 	clonedPredict := m.predict.Clone().(*Predict)
 	return &MultiChainComparison{
@@ -211,10 +211,7 @@ func (m *MultiChainComparison) GetSignature() core.Signature {
 // NewTypedMultiChainComparison creates a new type-safe MultiChainComparison module from a typed signature.
 // Typed modules use text-based parsing by default since they typically rely on prefixes.
 func NewTypedMultiChainComparison[TInput, TOutput any](M int, temperature float64, opts ...core.Option) *MultiChainComparison {
-	typedSig := core.NewTypedSignatureCached[TInput, TOutput]()
-	legacySig := typedSig.ToLegacySignature()
-
-	multiChain := NewMultiChainComparison(legacySig, M, temperature, opts...)
+	multiChain := NewMultiChainComparison(core.SignatureOf[TInput, TOutput](), M, temperature, opts...)
 	// Use clearer variable names for type display
 	var i TInput
 	var o TOutput

@@ -24,7 +24,7 @@ type Field struct {
 	Description     string
 	Prefix          string
 	Type            FieldType    // Modality: text, image, audio. Default is FieldTypeText.
-	Optional        bool         // False (zero value) means required. Read by adapters only.
+	Optional        bool         // False (zero value) means required.
 	GoType          reflect.Type // Optional Go type for schema derivation and coercion.
 	Schema          string       // Optional explicit ordered JSON Schema for this field, as JSON text.
 	NativeReasoning bool         // True when this field may be satisfied by model native reasoning.

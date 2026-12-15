@@ -44,6 +44,41 @@ func (m *instructionModule) Clone() core.Module {
 	}
 }
 
+type selfCloningModule struct{ *instructionModule }
+
+func (m *selfCloningModule) Clone() core.Module { return m }
+
+func TestMIPRORejectsProgramsWithoutPredictors(t *testing.T) {
+	leaf := &selfCloningModule{newInstructionModule("task", "original")}
+	program := core.NewProgramFromModule("pipeline", core.NewModuleChain(leaf))
+	model := new(testutil.MockLLM)
+	model.On("Generate", mock.Anything, mock.Anything, mock.Anything).Return(&core.LLMResponse{Content: "replacement"}, nil)
+	strategy := new(MockSearchStrategy)
+	strategy.On("Initialize", mock.Anything).Return(nil)
+	strategy.On("SuggestParams", mock.Anything).Return(map[string]any{"module_0_instruction": 1.0}, nil)
+	strategy.On("UpdateResults", mock.Anything, mock.Anything).Return(nil)
+	m := NewMIPRO(nil, WithModels(model, model), WithNumTrials(1), WithNumCandidates(1), WithSearchStrategy(strategy))
+	examples := []core.Example{{Inputs: map[string]any{"input": "sample"}}}
+	_, err := m.CompileExamples(t.Context(), program, examples, func(_, _ map[string]any) float64 { return 0 })
+	assert.Equal(t, "original", leaf.GetSignature().Instruction)
+	require.ErrorContains(t, err, "no Predict module")
+	model.AssertNotCalled(t, "Generate", mock.Anything, mock.Anything, mock.Anything)
+}
+
+func TestMIPROIgnoresDeterministicSteps(t *testing.T) {
+	model := new(testutil.MockLLM)
+	model.On("Generate", mock.Anything, mock.Anything, mock.Anything).Return(&core.LLMResponse{Content: "replacement"}, nil).Times(4)
+	g := InstructionGenerator{PromptModel: model, MaxCandidates: 4}
+	helper := &selfCloningModule{newInstructionModule("helper", "original")}
+	p := newStaticCandidateTestModule("")
+	program := core.NewProgramFromModule("pipeline", core.NewModuleChain(helper, helper, core.NewModuleChain(helper, p)))
+	candidates, err := g.GenerateCandidates(t.Context(), program, nil)
+	require.NoError(t, err)
+	require.Len(t, candidates, 1)
+	require.Len(t, candidates[0], 4)
+	model.AssertExpectations(t)
+}
+
 // TestMIPRO contains all tests for the MIPRO optimizer.
 func TestMIPRO(t *testing.T) {
 	t.Run("Constructor and Configuration", func(t *testing.T) {
@@ -136,7 +171,6 @@ func TestMIPRO(t *testing.T) {
 
 			program := createTestProgram()
 
-			mockModule := program.Modules["test"].(*MockModule)
 			// Sample example
 			sampleExample := core.Example{
 				Inputs:  map[string]any{"prompt": "sample input"},
@@ -162,11 +196,6 @@ func TestMIPRO(t *testing.T) {
 			mockStrategy.On("SuggestParams", mock.Anything).Return(map[string]any{"module_0_instruction": float64(0)}, nil).Once()
 
 			mockStrategy.On("UpdateResults", mock.Anything, mock.AnythingOfType("float64")).Return(nil).Once()
-			mockModule.On("Clone").Return(mockModule).Maybe()
-			mockModule.On("SetSignature", mock.Anything).Return().Maybe()
-			mockModule.On("SetLLM", mock.Anything).Return().Maybe()
-			mockModule.On("GetSignature").Return(program.Modules["test"].GetSignature()).Maybe()
-			mockModule.On("Process", mock.Anything, mock.Anything).Return(map[string]any{"output": "mocked output"}, nil).Maybe()
 			dataset.On("Reset").Return()
 			dataset.On("Next").Return(sampleExample, true)
 			dataset.On("Next").Return(core.Example{}, false)
@@ -177,7 +206,6 @@ func TestMIPRO(t *testing.T) {
 			assert.NoError(t, err)
 			assert.NotNil(t, result)
 			assert.Equal(t, 0.8, mipro.state.BestScore)
-			mockModule.AssertExpectations(t)
 			mockStrategy.AssertExpectations(t)
 			dataset.AssertNumberOfCalls(t, "Reset", 1)
 			dataset.AssertNumberOfCalls(t, "Next", 2)
@@ -195,8 +223,6 @@ func TestMIPRO(t *testing.T) {
 			mipro.searchStrategy = mockStrategy
 
 			program := createTestProgram()
-			program.Modules["test"].(*MockModule).On("Process", mock.Anything, mock.Anything).Return(
-				map[string]any{"output": "test"}, nil).Maybe()
 			dataset := createTestDataset()
 
 			// Cast to mock dataset to set expectations
@@ -250,7 +276,6 @@ func TestMIPRO(t *testing.T) {
 			mipro.searchStrategy = mockStrategy
 			program := createTestProgram()
 			dataset := createTestDataset()
-			mockMod := program.Modules["test"].(*MockModule)
 			mockDataset := dataset.(*testutil.MockDataset)
 
 			sampleExample := core.Example{Inputs: map[string]any{"prompt": "converge_test"}}
@@ -268,12 +293,6 @@ func TestMIPRO(t *testing.T) {
 
 			mockStrategy.On("UpdateResults", mock.Anything, 0.8).Return(nil).Maybe()
 
-			mockMod.On("Clone").Return(mockMod).Maybe()
-			mockMod.On("Clone").Return(mockMod).Maybe()
-			mockMod.On("SetSignature", mock.Anything).Return().Maybe()
-			mockMod.On("SetLLM", mock.Anything).Return().Maybe()
-			mockMod.On("GetSignature").Return(program.Modules["test"].GetSignature()).Maybe()
-			mockMod.On("Process", mock.Anything, mock.Anything).Return(map[string]any{"output": "test"}, nil).Maybe()
 			mockDataset.On("Reset").Return().Once()
 			mockDataset.On("Next").Return(sampleExample, true).Twice()
 			mockDataset.On("Next").Return(core.Example{}, false).Once()
@@ -287,7 +306,6 @@ func TestMIPRO(t *testing.T) {
 			assert.NotNil(t, optimizedProgram)
 			assert.True(t, time.Since(start) < time.Second)
 			mockStrategy.AssertExpectations(t)
-			mockMod.AssertExpectations(t)
 			mockDataset.AssertExpectations(t)
 		})
 
@@ -306,12 +324,12 @@ func TestMIPRO(t *testing.T) {
 			strategy.On("UpdateResults", mock.Anything, -0.5).Return(nil).Once()
 			mipro.searchStrategy = strategy
 
-			module := newInstructionModule("test", "original")
+			module := newStaticCandidateTestModule("original")
 			program := core.NewProgramWithForwardFactory(
 				map[string]core.Module{"test": module},
 				func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 					return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-						return modules["test"].Process(ctx, inputs)
+						return map[string]any{"instruction": modules["test"].GetSignature().Instruction}, nil
 					}
 				},
 			)
@@ -387,18 +405,12 @@ func TestMIPRO(t *testing.T) {
 			mockDataset.On("Next").Return(core.Example{Inputs: map[string]any{"prompt": "tpe_test"}}, true).Maybe()
 			mockDataset.On("Next").Return(core.Example{Inputs: map[string]any{"prompt": "tpe_test2"}}, true).Maybe()
 			mockDataset.On("Next").Return(core.Example{}, false).Maybe()
-			// Need mock expectations for the module inside the program
-			mockMod := program.Modules["test"].(*MockModule)
-			mockMod.On("SetSignature", mock.Anything).Maybe()
-			mockMod.On("SetLLM", mock.Anything).Maybe()
 
-			mockMod.On("Process", mock.Anything, mock.Anything).Return(map[string]any{"output": "test"}, nil).Maybe()
 			optimizedProgram, err := mipro.Compile(ctx, program, dataset, nil)
 
 			assert.NoError(t, err)
 			assert.NotNil(t, optimizedProgram)
 			mockDataset.AssertExpectations(t)
-			mockMod.AssertExpectations(t)
 		})
 	})
 }
@@ -435,27 +447,9 @@ func createTestMIPRO(t *testing.T) *MIPRO {
 }
 
 func createTestProgram() core.Program {
-	mockModule := new(MockModule)
-	signature := core.NewSignature(
-		[]core.InputField{{Name: "input"}},
-		[]core.OutputField{{Name: "output"}},
-	).WithInstruction("Test Instruction")
-
-	mockModule.On("GetSignature").Return(signature).Maybe()
-	mockModule.On("Clone").Return(mockModule).Maybe()
-
-	return core.NewProgramWithForwardFactory(
-		map[string]core.Module{"test": mockModule},
-		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				modInstance, ok := modules["test"]
-				if !ok {
-					return nil, fmt.Errorf("module 'test' not found in program")
-				}
-				return modInstance.Process(ctx, inputs)
-			}
-		},
-	)
+	p := modules.NewPredict(core.NewSignature([]core.InputField{{Name: "prompt"}}, []core.OutputField{{Name: "completion"}}).WithInstruction("Test Instruction")).WithTextOutput()
+	p.SetLLM(&gepaLoopLLM{generate: func(string) (*core.LLMResponse, error) { return &core.LLMResponse{Content: "completion: ok"}, nil }})
+	return core.NewProgramFromModule("test", p)
 }
 
 func createTestDataset() core.Dataset {
@@ -493,8 +487,8 @@ func TestMIPROCreateCandidateProgram_UsesDeterministicModuleOrder(t *testing.T) 
 	mipro := createTestMIPRO(t)
 	baseProgram := core.NewProgramWithForwardFactory(
 		map[string]core.Module{
-			"beta":  newInstructionModule("beta", "beta base"),
-			"alpha": newInstructionModule("alpha", "alpha base"),
+			"beta":  newStaticCandidateTestModule("beta base"),
+			"alpha": newStaticCandidateTestModule("alpha base"),
 		},
 		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
@@ -542,7 +536,7 @@ func TestMIPROCompileResetsStateAndMaterializesLegacyDatasetOnce(t *testing.T) {
 	mipro.instructionGenerator.MaxCandidates = 0
 
 	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"test": newInstructionModule("test", "base")},
+		map[string]core.Module{"test": newStaticCandidateTestModule("base")},
 		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
 				return modules["test"].Process(ctx, inputs)
@@ -583,7 +577,7 @@ func TestMIPROCompileExamples(t *testing.T) {
 	mipro.instructionGenerator.MaxCandidates = 0
 
 	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"test": newInstructionModule("test", "base")},
+		map[string]core.Module{"test": newStaticCandidateTestModule("base")},
 		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
 				return modules["test"].Process(ctx, inputs)
@@ -634,7 +628,7 @@ func TestMIPROCompileExamplesUsesInvocationMetric(t *testing.T) {
 			mipro.instructionGenerator.MaxCandidates = 0
 
 			program := core.NewProgramWithForwardFactory(
-				map[string]core.Module{"test": newInstructionModule("test", "base")},
+				map[string]core.Module{"test": newStaticCandidateTestModule("base")},
 				func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 					return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
 						return modules["test"].Process(ctx, inputs)
@@ -689,19 +683,44 @@ func TestMIPROCompileDoesNotConsumeDatasetBeforePreparationSucceeds(t *testing.T
 	t.Run("search initialization failure", func(t *testing.T) {
 		initErr := fmt.Errorf("initialize search")
 		strategy := new(MockSearchStrategy)
-		strategy.On("Initialize", mock.Anything).Return(initErr).Once()
+		strategy.On("Initialize", mock.MatchedBy(func(config SearchConfig) bool {
+			// ModuleChain.Clone gives both slots their own instruction.
+			return config.ParamSpace["module_1_instruction"] != nil
+		})).Return(initErr).Once()
 		mipro := NewMIPRO(
 			func(example, prediction map[string]any, ctx context.Context) float64 { return 1 },
 			WithSearchStrategy(strategy),
 		)
 		dataset := newDataset()
 
-		_, err := mipro.Compile(context.Background(), core.Program{}, dataset, nil)
+		p := newStaticCandidateTestModule("seed")
+		program := core.NewProgramFromModule("chain", core.NewModuleChain(p, p))
+		_, err := mipro.Compile(t.Context(), program, dataset, nil)
 		assert.ErrorIs(t, err, initErr)
 		dataset.AssertNotCalled(t, "Reset")
 		dataset.AssertNotCalled(t, "Next")
 		strategy.AssertExpectations(t)
 	})
+}
+
+func TestMIPROCompileFailureReturnsOriginalProgram(t *testing.T) {
+	seed := newStaticCandidateTestModule("seed")
+	program := core.NewProgramFromModule("task", seed)
+	for _, entry := range []string{"Compile", "CompileWithScorer"} {
+		t.Run(entry, func(t *testing.T) {
+			m := createTestMIPRO(t)
+			m.instructionGenerator.MaxCandidates = 0
+			var result core.Program
+			var err error
+			if entry == "Compile" {
+				result, err = m.Compile(t.Context(), program, testutil.NewMockDataset(nil), nil)
+			} else {
+				result, err = m.CompileWithScorer(t.Context(), program, nil, nil)
+			}
+			require.ErrorContains(t, err, "no examples evaluated")
+			require.Same(t, seed, result.Modules["task"])
+		})
+	}
 }
 
 func TestMIPRORunOptimizationLoop_PropagatesUpdateResultsError(t *testing.T) {
@@ -715,7 +734,7 @@ func TestMIPRORunOptimizationLoop_PropagatesUpdateResultsError(t *testing.T) {
 	mipro.config.NumTrials = 1
 
 	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"test": newInstructionModule("test", "base")},
+		map[string]core.Module{"test": newStaticCandidateTestModule("base")},
 		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
 				return modules["test"].Process(ctx, inputs)
@@ -1119,7 +1138,7 @@ func TestMIPRORunsModeTrialsWithoutNumTrials(t *testing.T) {
 	mipro.instructionGenerator.MaxCandidates = 0
 
 	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"test": newInstructionModule("test", "base")},
+		map[string]core.Module{"test": newStaticCandidateTestModule("base")},
 		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
 				return modules["test"].Process(ctx, inputs)
@@ -1148,7 +1167,12 @@ func TestMIPRODemosHoldOnlyThePredictorsFields(t *testing.T) {
 		{Inputs: map[string]any{"question": "q1"}, Outputs: map[string]any{"completion": "c1"}},
 	}
 
-	demos := demosForPredictor(signature, examples)
+	first := modules.NewPredict(core.NewSignature([]core.InputField{{Name: "question"}}, []core.OutputField{{Name: "answer"}}))
+	base := core.NewProgramFromModule("pipeline", core.NewModuleChain(first, modules.NewPredict(signature)))
+	candidate := new(MIPRO).createCandidateProgram(base, map[string]any{"module_1_demos": 1.0}, [][]core.Example{nil, examples}, nil)
+	stages := candidate.Modules["pipeline"].(*core.ModuleChain).Modules
+	require.Empty(t, stages[0].(*modules.Predict).GetDemos())
+	demos := stages[1].(*modules.Predict).GetDemos()
 
 	// The predictor reads "answer" as an input, so the demo must hold it as
 	// one; left among the outputs it rendered as "answer: <nil>".

@@ -2473,19 +2473,22 @@ func testSIMBAPipelineProcessing(t *testing.T) {
 		started := make(chan struct{})
 		release := make(chan struct{})
 		var baseline, once sync.Once
-		program := core.NewProgram(map[string]core.Module{}, func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-			initial := false
-			baseline.Do(func() { initial = true })
-			if initial {
-				// Finish baseline scoring so cancellation exercises the pipeline workers.
-				return map[string]any{"answer": "ok"}, nil
-			}
-			once.Do(func() { close(started) })
-			select {
-			case <-release:
-				return map[string]any{"answer": "ok"}, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
+		program := createSIMBATestProgram()
+		program.SetForwardFactory(func(map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
+			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
+				initial := false
+				baseline.Do(func() { initial = true })
+				if initial {
+					// Finish baseline scoring so cancellation exercises the pipeline workers.
+					return map[string]any{"answer": "ok"}, nil
+				}
+				once.Do(func() { close(started) })
+				select {
+				case <-release:
+					return map[string]any{"answer": "ok"}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 		})
 		simba := NewSIMBA(
@@ -2503,7 +2506,12 @@ func testSIMBAPipelineProcessing(t *testing.T) {
 			done <- err
 		}()
 
-		<-started
+		select {
+		case <-started:
+		case err := <-done:
+			cancel()
+			t.Fatalf("compile finished before the pipeline started: %v", err)
+		}
 		cancel()
 		close(release)
 

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/XiaoConstantine/dspy-go/internal/testutil"
+	"github.com/XiaoConstantine/dspy-go/pkg/adapters"
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/datasets"
 	"github.com/XiaoConstantine/dspy-go/pkg/modules"
@@ -552,19 +553,22 @@ func setupBootstrapBenchmarkLLM() *MockLLM {
 // reach the Predict module inside a composite. Before the fix the optimizer
 // saw no module with demonstrations and returned without calling the teacher.
 func TestBootstrapFewShotBootstrapsChainOfThought(t *testing.T) {
-	mockLLM := setupTestMockLLM(t)
+	// Even a passing answer cannot teach the chain if it omits the rationale.
+	llm := &scriptLLM{behave: func(_, prompt string) (string, error) {
+		switch {
+		case strings.Contains(prompt, "France?"):
+			return "<response><answer>Paris</answer></response>", nil
+		case strings.Contains(prompt, "Germany?"):
+			return "<response><rationale>checked map</rationale><answer>Berlin</answer></response>", nil
+		default:
+			return "<response><rationale>checked atlas</rationale><answer>Rome</answer></response>", nil
+		}
+	}}
+	useScriptLLM(t, llm)
 	cot := modules.NewChainOfThought(core.NewSignature(
 		[]core.InputField{{Field: core.NewField("question")}},
 		[]core.OutputField{{Field: core.NewField("answer")}},
 	))
-	student := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"cot": cot},
-		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return modules["cot"].Process(ctx, inputs)
-			}
-		},
-	)
 	train := []core.Example{
 		{Inputs: map[string]any{"question": "Capital of France?"}, Outputs: map[string]any{"answer": "Paris"}},
 		{Inputs: map[string]any{"question": "Capital of Germany?"}, Outputs: map[string]any{"answer": "Berlin"}},
@@ -572,18 +576,80 @@ func TestBootstrapFewShotBootstrapsChainOfThought(t *testing.T) {
 	}
 
 	optimizer := NewBootstrapFewShot(nil, 2)
-	compiled, err := optimizer.CompileWithScorer(core.WithExecutionState(context.Background()), student, train,
+	student := core.NewProgramFromModule("cot", cot)
+	compiled, err := optimizer.CompileWithScorer(t.Context(), student, train,
 		core.ScorerFunc(func(context.Context, core.Example, map[string]any) (float64, error) { return 1, nil }))
 	require.NoError(t, err)
 
-	compiledCoT, ok := compiled.Modules["cot"].(*modules.ChainOfThought)
-	require.True(t, ok)
-	demos := compiledCoT.Predict.GetDemos()
+	demos := compiled.Modules["cot"].(*modules.ChainOfThought).Predict.GetDemos()
 	require.Len(t, demos, 2)
-	assert.Equal(t, "Capital of France?", demos[0].Inputs["question"])
-	assert.Equal(t, "Capital of Germany?", demos[1].Inputs["question"])
-	mockLLM.AssertNumberOfCalls(t, "Generate", 2)
+	assert.Equal(t, "Capital of Germany?", demos[0].Inputs["question"])
+	assert.Equal(t, "checked map", demos[0].Outputs["rationale"])
+	assert.Equal(t, "Capital of Italy?", demos[1].Inputs["question"])
+	assert.Len(t, llm.prompts, 3)
 	assert.Empty(t, cot.Predict.GetDemos(), "the student program must not be modified")
+}
+
+func TestBootstrapFewShotSkipsMissingTextRationale(t *testing.T) {
+	useScriptLLM(t, &scriptLLM{behave: func(_, prompt string) (string, error) {
+		if strings.Contains(prompt, "France?") {
+			return "answer: Paris", nil
+		}
+		return "rationale: checked map\nanswer: Berlin", nil
+	}})
+	cot := modules.NewChainOfThought(scriptQASignature(""))
+	cot.Predict.WithTextOutput()
+	train := []core.Example{{Inputs: map[string]any{"question": "France?"}}, {Inputs: map[string]any{"question": "Germany?"}}}
+	compiled, err := NewBootstrapFewShot(nil, 1).CompileWithScorer(t.Context(), core.NewProgramFromModule("cot", cot), train,
+		core.MetricScorer(func(_, _ map[string]any) float64 { return 1 }))
+	require.NoError(t, err)
+	demos := compiled.Modules["cot"].(*modules.ChainOfThought).Predict.GetDemos()
+	require.Len(t, demos, 1)
+	assert.Equal(t, "checked map", demos[0].Outputs["rationale"])
+}
+
+func TestBootstrapFewShotKeepsPassingJSONFallbackInOrder(t *testing.T) {
+	llm := &scriptLLM{behave: func(_, prompt string) (string, error) {
+		if strings.Contains(prompt, "France?") {
+			return `{"answer":"Paris"}`, nil
+		}
+		return "<answer>Berlin</answer>", nil
+	}}
+	useScriptLLM(t, llm)
+	p := modules.NewPredict(scriptQASignature("")).WithAdapter(adapters.NewXMLAdapter())
+	train := []core.Example{{Inputs: map[string]any{"question": "France?"}}, {Inputs: map[string]any{"question": "Germany?"}}}
+	compiled, err := NewBootstrapFewShot(nil, 2).CompileWithScorer(t.Context(), core.NewProgramFromModule("qa", p), train,
+		core.MetricScorer(func(_, _ map[string]any) float64 { return 1 }))
+	require.NoError(t, err)
+	require.Len(t, llm.prompts, 3, "two XML requests and one JSON retry")
+	demos := compiled.Modules["qa"].(*modules.Predict).GetDemos()
+	require.Len(t, demos, 2)
+	assert.Equal(t, "Paris", demos[0].Outputs["answer"])
+	assert.Equal(t, "Berlin", demos[1].Outputs["answer"])
+}
+
+func TestBootstrapFewShotAllowsOmittedOptionalOutputs(t *testing.T) {
+	type Out struct {
+		Answer string
+		Note   *string
+	}
+	p := modules.NewTypedPredict[struct{ Question string }, Out]()
+	p.SetInterceptors([]core.ModuleInterceptor{func(_ context.Context, in map[string]any, _ *core.ModuleInfo, _ core.ModuleHandler, _ ...core.Option) (map[string]any, error) {
+		if in["question"] == "missing answer" {
+			return map[string]any{"note": "no answer"}, nil
+		}
+		return map[string]any{"answer": "Paris"}, nil
+	}})
+	train := []core.Example{
+		{Inputs: map[string]any{"question": "missing answer"}},
+		{Inputs: map[string]any{"question": "Capital?"}},
+	}
+	compiled, err := NewBootstrapFewShot(nil, 2).CompileWithScorer(t.Context(), core.NewProgramFromModule("qa", p), train,
+		core.MetricScorer(func(_, _ map[string]any) float64 { return 1 }))
+	require.NoError(t, err)
+	demos := compiled.Modules["qa"].(*modules.Predict).GetDemos()
+	require.Len(t, demos, 1)
+	assert.Equal(t, map[string]any{"answer": "Paris"}, demos[0].Outputs)
 }
 
 func TestBootstrapFewShotKeepsLookingPastRejectedExamples(t *testing.T) {
@@ -626,6 +692,22 @@ func bootstrapQuestions(t *testing.T, compiled core.Program) []any {
 }
 
 func keepEverything(_, _ map[string]any, _ context.Context) bool { return true }
+
+func TestBootstrapDirectAnswerRequiresPredictorInputs(t *testing.T) {
+	sig := scriptQASignature("base")
+	sig.Inputs = append(sig.Inputs, core.InputField{Field: core.NewField("hint", core.WithOptional())})
+	p := modules.NewPredict(sig)
+	program := core.NewProgramWithForwardFactory(map[string]core.Module{"predictor": p},
+		func(map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
+			return func(context.Context, map[string]any) (map[string]any, error) {
+				return map[string]any{"answer": "Paris"}, nil
+			}
+		})
+	train := []map[string]any{{"unrelated": "skip"}, {"question": "Capital of France?"}}
+	compiled, err := NewBootstrapFewShot(keepEverything, 1).CompileLegacy(t.Context(), program, program, train)
+	require.NoError(t, err)
+	assert.Equal(t, []any{"Capital of France?"}, bootstrapQuestions(t, compiled))
+}
 
 // bootstrapTrainset returns n legacy train examples asking q<i>.
 func bootstrapTrainset(n int) []map[string]any {
@@ -768,6 +850,55 @@ func TestBootstrapFewShotGivesEachPredictorItsOwnDemos(t *testing.T) {
 	}
 	assert.Contains(t, prompts[0], "question: q0\nrationale: why-q0\nquery: search-q0\n")
 	assert.Contains(t, prompts[1], "query: search-q0\nanswer: gold-q0\n")
+}
+
+func TestBootstrapFewShotSharedPreprocessing(t *testing.T) {
+	model := &scriptLLM{behave: func(_, _ string) (string, error) { return "answer: ok", nil }}
+	useScriptLLM(t, model)
+	pre := &selfCloningModule{newInstructionModule("prep", "run")}
+	p := modules.NewPredict(scriptQASignature("base"))
+	program := core.NewProgramFromModule("pipeline", core.NewModuleChain(pre, p))
+	b := NewBootstrapFewShot(keepEverything, 1)
+	compiled, err := b.CompileLegacy(t.Context(), program, program, bootstrapTrainset(1))
+	require.NoError(t, err)
+	require.Len(t, compiled.Modules["pipeline"].(*core.ModuleChain).Modules[1].(*modules.Predict).GetDemos(), 1)
+	require.Empty(t, p.GetDemos())
+
+	// ModuleChain propagates a teacher override even to non-predictor children.
+	core.SetTeacherLLM(model)
+	_, err = b.CompileLegacy(t.Context(), program, program, bootstrapTrainset(1))
+	require.ErrorContains(t, err, "shares module")
+	require.Nil(t, pre.LLM)
+}
+
+func TestBootstrapFewShotPairsPredictorOccurrences(t *testing.T) {
+	for _, tc := range []string{"shared predictor", "teacher preprocessing"} {
+		t.Run(tc, func(t *testing.T) {
+			calls := 0
+			useScriptLLM(t, &scriptLLM{behave: func(_, _ string) (string, error) {
+				calls++
+				return fmt.Sprintf("answer: stage-%d", calls), nil
+			}})
+			p := modules.NewPredict(scriptQASignature("base"))
+			student := core.NewProgramFromModule("pipeline", core.NewModuleChain(p, p))
+			teacher := student
+			if tc == "teacher preprocessing" {
+				student = core.NewProgramFromModule("pipeline", core.NewModuleChain(p, p.Clone()))
+				teacher = core.NewProgramFromModule("pipeline", core.NewModuleChain(newInstructionModule("prep", "run"), p.Clone(), p.Clone()))
+			}
+
+			compiled, err := NewBootstrapFewShot(keepEverything, 1).CompileLegacy(t.Context(), student, teacher, bootstrapTrainset(1))
+			require.NoError(t, err)
+			stages := compiled.Modules["pipeline"].(*core.ModuleChain).Modules
+			require.Len(t, stages, 2)
+			for i, stage := range stages {
+				demos := stage.(*modules.Predict).GetDemos()
+				require.Len(t, demos, 1)
+				require.Equal(t, fmt.Sprintf("stage-%d", i+1), demos[0].Outputs["answer"])
+			}
+			require.Empty(t, p.GetDemos())
+		})
+	}
 }
 
 func TestBootstrapFewShotRequiresMatchingTeacherPredictors(t *testing.T) {

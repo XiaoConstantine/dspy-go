@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/structtag"
 )
 
 // ParseJSONResponse attempts to parse a string response as JSON.
@@ -148,15 +149,7 @@ func ConvertTypedInputsToLegacy(inputs any) (map[string]any, error) {
 			continue
 		}
 
-		fieldName := strings.ToLower(field.Name) // Question → question
-		if dspyTag := field.Tag.Get("dspy"); dspyTag != "" {
-			parts := strings.Split(dspyTag, ",")
-			if len(parts) > 0 && parts[0] != "" {
-				fieldName = parts[0] // Override lowercase default if specified
-			}
-		}
-
-		// Convert field value to interface{}
+		fieldName, _ := structtag.Parse(field)
 		result[fieldName] = value.Interface()
 	}
 
@@ -220,17 +213,12 @@ func PopulateStructFromMap(structValue reflect.Value, structType reflect.Type, d
 			continue
 		}
 
-		// Get field name from dspy tag or use struct field name
-		fieldName := field.Name
-		if dspyTag := field.Tag.Get("dspy"); dspyTag != "" {
-			parts := strings.Split(dspyTag, ",")
-			if len(parts) > 0 && parts[0] != "" {
-				fieldName = parts[0]
-			}
-		}
-
-		// Get value from map
+		fieldName, _ := structtag.Parse(field)
 		value, exists := data[fieldName]
+		if !exists && field.Tag.Get("dspy") == "" {
+			// Non-DSPy maps can use the exact Go field name.
+			value, exists = data[field.Name]
+		}
 		if !exists {
 			// Field not found in map - leave as zero value
 			continue
@@ -259,6 +247,15 @@ func SetFieldValue(fieldValue reflect.Value, value any) error {
 	// Direct assignment if types match
 	if valueReflect.Type().AssignableTo(fieldType) {
 		fieldValue.Set(valueReflect)
+		return nil
+	}
+
+	if fieldType.Kind() == reflect.Pointer && fieldType.Elem().Kind() != reflect.Pointer && valueReflect.Kind() != reflect.Pointer {
+		ptr := reflect.New(fieldType.Elem())
+		if err := SetFieldValue(ptr.Elem(), value); err != nil {
+			return err
+		}
+		fieldValue.Set(ptr)
 		return nil
 	}
 

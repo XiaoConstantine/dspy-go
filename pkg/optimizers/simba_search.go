@@ -8,10 +8,9 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"sync"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
-	"github.com/XiaoConstantine/dspy-go/pkg/modules"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 )
 
 // SIMBAPredictorTrace records one successful predictor invocation, not the
@@ -183,56 +182,17 @@ func (s *SIMBA) prepareStep(ctx context.Context, examples []core.Example, scorer
 	return batch, ctx.Err()
 }
 
-// simbaPredictors assigns stable names even to nested predictors with identical
-// signatures. Alias references to the same predictor receive only one name.
-func simbaPredictors(program core.Program) map[string]*modules.Predict {
-	result := make(map[string]*modules.Predict)
-	seen := make(map[*modules.Predict]bool)
-	for _, name := range slices.Sorted(maps.Keys(program.Modules)) {
-		for i, predictor := range demoPredictors(program.Modules[name]) {
-			if !seen[predictor] {
-				result[fmt.Sprintf("%s/%d", name, i)] = predictor
-				seen[predictor] = true
-			}
-		}
-	}
-	return result
-}
-
 // traceForward isolates observations per example; parallel examples never share
 // a trace buffer. Record only declared fields so provider metadata is not a demo.
 func simbaTraceForward(ctx context.Context, program core.Program, inputs map[string]any) (map[string]any, []SIMBAPredictorTrace, error) {
-	names := make(map[*modules.Predict]string)
-	for name, predictor := range simbaPredictors(program) {
-		names[predictor] = name
-	}
-	var mu sync.Mutex
-	var traces []SIMBAPredictorTrace
-	ctx = modules.WithPredictionObserver(ctx, func(p *modules.Predict, inputs, outputs map[string]any) {
-		name, ok := names[p]
-		if !ok {
-			return
-		}
-		trace := SIMBAPredictorTrace{Name: name, Inputs: make(map[string]any), Outputs: make(map[string]any)}
-		for _, field := range p.GetSignature().Inputs {
-			value, exists := inputs[field.Name]
-			if !exists {
-				return
-			}
-			trace.Inputs[field.Name] = value
-		}
-		for _, field := range p.GetSignature().Outputs {
-			value, exists := outputs[field.Name]
-			if !exists {
-				return
-			}
-			trace.Outputs[field.Name] = value
-		}
-		mu.Lock()
-		traces = append(traces, trace)
-		mu.Unlock()
-	})
+	ctx, calls := predtrace.Collect(ctx, predictorNames(instructionTargets(program)))
 	prediction, err := program.Forward(ctx, inputs)
+	var traces []SIMBAPredictorTrace
+	for _, call := range calls() {
+		if demo, ok := demonstration(call); ok {
+			traces = append(traces, SIMBAPredictorTrace{Name: call.Name, Inputs: demo.Inputs, Outputs: demo.Outputs})
+		}
+	}
 	return prediction, traces, err
 }
 
@@ -240,7 +200,7 @@ func (s *SIMBA) limitProposalDemos(program core.Program) {
 	if s.config.MaxDemos <= 0 {
 		return
 	}
-	for _, predictor := range simbaPredictors(program) {
+	for _, predictor := range namedPredictors(program) {
 		demos := predictor.GetDemos()
 		if len(demos) > s.config.MaxDemos {
 			predictor.SetDemos(slices.Clone(demos[len(demos)-s.config.MaxDemos:]))
@@ -259,9 +219,10 @@ func (s *SIMBA) appendDemo(program core.Program, bucket simbaBucket) (core.Progr
 	}
 	variant := program.Clone()
 	changed := false
-	for name, predictor := range simbaPredictors(variant) {
-		trace, ok := last[name]
-		if !ok {
+	for _, target := range instructionTargets(variant) {
+		predictor := target.Predict
+		trace, found := last[target.name]
+		if !found {
 			continue
 		}
 		// Keep the newest demos and make room for exactly one successful trace.
@@ -287,18 +248,11 @@ func simbaFormatPredictorTraces(traces []SIMBAPredictorTrace) string {
 
 func (s *SIMBA) generateBucketRuleCandidate(ctx context.Context, parent core.Program, bucket simbaBucket) (core.Program, error) {
 	variant := parent.Clone()
-	targets := simbaInstructionModules(variant)
+	targets := instructionTargets(variant)
 	if len(targets) == 0 {
 		return variant, nil
 	}
 	target := targets[s.proposalIntn(ctx, len(targets))]
-	name := target.GetModuleType()
-	for path, predictor := range simbaPredictors(variant) {
-		if target == predictor {
-			name = path
-			break
-		}
-	}
 	var prompt string
 	if bucket.gap > 0 {
 		prompt = s.buildTrajectoryAnalysisPrompt([]Trajectory{bucket.best}, []Trajectory{bucket.worst})
@@ -309,7 +263,7 @@ func (s *SIMBA) generateBucketRuleCandidate(ctx context.Context, parent core.Pro
 		return s.perturbProgram(ctx, parent)
 	}
 	prompt += fmt.Sprintf("\n\nTarget predictor: %s\nSignature: %s\nCurrent instruction: %s\nWrite RULE lines only for this predictor's sub-task. Use other predictors' traces as context, not as this predictor's inputs or outputs.",
-		name, target.GetSignature().String(), target.GetSignature().Instruction)
+		target.name, target.GetSignature().String(), target.GetSignature().Instruction)
 	core.RecordModelCall(ctx, s.analyzerModel)
 	response, err := s.analyzerModel.Generate(ctx, s.withIntrospection(prompt))
 	if err != nil {

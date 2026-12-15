@@ -33,6 +33,7 @@ import (
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/XiaoConstantine/dspy-go/pkg/logging"
 )
 
@@ -148,7 +149,11 @@ func (p *Parallel) Process(ctx context.Context, inputs map[string]any, opts ...c
 	batchInputs, ok := inputs["batch_inputs"].([]map[string]any)
 	if !ok {
 		// If not batch, treat as single input
-		result, err := p.innerModule.Process(ctx, inputs, opts...)
+		child, commit := predtrace.Child(ctx)
+		result, err := p.innerModule.Process(child, inputs, opts...)
+		if err == nil {
+			commit()
+		}
 		return result, err
 	}
 
@@ -175,9 +180,10 @@ func (p *Parallel) Process(ctx context.Context, inputs map[string]any, opts ...c
 
 	// Start workers
 	var wg sync.WaitGroup
+	commits := make([]func(), len(batchInputs))
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go p.worker(workerCtx, &wg, jobs, results, opts...)
+		go p.worker(workerCtx, &wg, jobs, results, commits, opts...)
 	}
 
 	// Send jobs
@@ -215,11 +221,11 @@ func (p *Parallel) Process(ctx context.Context, inputs map[string]any, opts ...c
 	}()
 
 	// Process results
-	parallelResults := make([]ParallelResult, 0, len(batchInputs))
+	sortedResults := make([]ParallelResult, len(batchInputs))
 	var firstError error
 
 	for result := range results {
-		parallelResults = append(parallelResults, result)
+		sortedResults[result.Index] = result
 
 		// Handle stop on first error
 		if p.options.StopOnFirstError && result.Error != nil && firstError == nil {
@@ -244,11 +250,10 @@ func (p *Parallel) Process(ctx context.Context, inputs map[string]any, opts ...c
 			})
 	}
 
-	// Sort results by original index to maintain order
-	sortedResults := make([]ParallelResult, len(batchInputs))
-	for _, result := range parallelResults {
-		if result.Index < len(sortedResults) {
-			sortedResults[result.Index] = result
+	// Demo selection must follow input order, not worker completion order.
+	for i, result := range sortedResults {
+		if result.Success {
+			commits[i]()
 		}
 	}
 
@@ -268,7 +273,7 @@ type jobInput struct {
 }
 
 // worker processes jobs from the jobs channel.
-func (p *Parallel) worker(ctx context.Context, wg *sync.WaitGroup, jobs <-chan jobInput, results chan<- ParallelResult, opts ...core.Option) {
+func (p *Parallel) worker(ctx context.Context, wg *sync.WaitGroup, jobs <-chan jobInput, results chan<- ParallelResult, commits []func(), opts ...core.Option) {
 	defer wg.Done()
 	logger := logging.GetLogger()
 
@@ -283,7 +288,8 @@ func (p *Parallel) worker(ctx context.Context, wg *sync.WaitGroup, jobs <-chan j
 			// All workers previously shared the same ExecutionState, causing lock contention
 			// in StartSpan/EndSpan calls. Each job now gets its own ExecutionState while
 			// still inheriting other context values (deadlines, trace IDs, etc.) from parent.
-			jobCtx := core.WithFreshExecutionState(ctx)
+			jobCtx, commit := predtrace.Child(core.WithFreshExecutionState(ctx))
+			commits[job.index] = commit
 
 			// Process the job with isolated execution context
 			logger.Debug(jobCtx, "Worker processing job %d", job.index)
@@ -356,7 +362,7 @@ func (p *Parallel) countSuccessful(results []ParallelResult) int {
 	return count
 }
 
-// Clone creates a deep copy of the Parallel module.
+// Clone copies the parallel options and clones the wrapped module.
 func (p *Parallel) Clone() core.Module {
 	return &Parallel{
 		BaseModule:  *p.BaseModule.Clone().(*core.BaseModule),

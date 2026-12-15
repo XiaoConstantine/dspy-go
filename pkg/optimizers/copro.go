@@ -3,6 +3,7 @@ package optimizers
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"regexp"
@@ -163,7 +164,7 @@ func (c *COPRO) Compile(ctx context.Context, program core.Program, dataset core.
 
 	// A program with nothing to optimize is rejected without consuming the
 	// dataset.
-	if len(c.extractPredictors(program)) == 0 {
+	if len(namedPredictors(program)) == 0 {
 		return c.compileExamples(ctx, program, nil, scorer)
 	}
 
@@ -211,59 +212,29 @@ func (c *COPRO) prepareCompile(ctx context.Context, scorer core.Scorer) (context
 }
 
 func (c *COPRO) compileExamples(ctx context.Context, program core.Program, examples []core.Example, scorer core.Scorer) (core.Program, error) {
-	if err := requireRebindableProgram(program); err != nil {
+	optimizedProgram, err := cloneForOptimization(program, predictorLeaves)
+	if err != nil {
 		return program, err
 	}
 	logger := logging.GetLogger()
 	ctx, span := core.StartSpan(ctx, "COPROCompilation")
 	defer core.EndSpan(ctx)
 
-	// Clone the program for optimization
-	optimizedProgram := program.Clone()
-
 	// Extract all Predict modules that need optimization
-	predictors := c.extractPredictors(optimizedProgram)
-	if len(predictors) == 0 {
-		return program, fmt.Errorf("COPRO: program has no Predict module to optimize")
-	}
+	predictors := namedPredictors(optimizedProgram)
 	if program.Forward == nil {
 		return program, fmt.Errorf("COPRO: program has no forward function, so its candidates cannot be scored")
 	}
 
 	logger.Info(ctx, "COPRO: Found %d Predict modules to optimize", len(predictors))
 
-	predictorNames := make([]string, 0, len(predictors))
-	for name := range predictors {
-		predictorNames = append(predictorNames, name)
-	}
-	sort.Strings(predictorNames)
-
-	if err := c.optimizePredictors(ctx, optimizedProgram, predictorNames, examples, scorer); err != nil {
+	if err := c.optimizePredictors(ctx, optimizedProgram, predictors, examples, scorer); err != nil {
 		span.WithError(err)
 		return optimizedProgram, err
 	}
 
 	span.WithAnnotation("optimized_predictors", len(predictors))
 	return optimizedProgram, nil
-}
-
-// extractPredictors finds all Predict modules in the program, including those
-// nested in composites such as ChainOfThought. A module's first predictor is
-// keyed by the module name and any further ones by "name[i]".
-func (c *COPRO) extractPredictors(program core.Program) map[string]*modules.Predict {
-	predictors := make(map[string]*modules.Predict)
-
-	for moduleName, module := range program.Modules {
-		for i, predictor := range demoPredictors(module) {
-			name := moduleName
-			if i > 0 {
-				name = fmt.Sprintf("%s[%d]", moduleName, i)
-			}
-			predictors[name] = predictor
-		}
-	}
-
-	return predictors
 }
 
 // coproSearch is the search state of one predictor.
@@ -285,16 +256,15 @@ func promptCandidateKey(candidate PromptCandidate) string {
 	return candidate.Instruction + "\x00" + candidate.Prefix
 }
 
-// optimizePredictors optimizes the instruction and output prefix of the
-// predictors called names (see extractPredictors) and installs the winners in
-// program. Candidates are scored by running the whole program on all examples.
+// optimizePredictors installs the winning instruction and output prefix for
+// each predictor. It scores candidates by running the whole program on all examples.
 //
 // As in DSPy, the predictors take turns within each depth: a predictor's
 // candidates are scored with the other predictors' current winners installed,
 // and are scored again after one of those winners changes. A good prompt for
 // one predictor is therefore still found when it only pays off together with
 // a better prompt for another.
-func (c *COPRO) optimizePredictors(ctx context.Context, program core.Program, names []string, examples []core.Example, scorer core.Scorer) error {
+func (c *COPRO) optimizePredictors(ctx context.Context, program core.Program, predictors map[string]*modules.Predict, examples []core.Example, scorer core.Scorer) error {
 	ctx, _ = core.StartSpan(ctx, "OptimizePredictorPrompts")
 	defer core.EndSpan(ctx)
 
@@ -305,13 +275,9 @@ func (c *COPRO) optimizePredictors(ctx context.Context, program core.Program, na
 		return fmt.Errorf("no examples in dataset for optimization")
 	}
 
-	predictors := c.extractPredictors(program)
-	searches := make([]*coproSearch, len(names))
-	for i, name := range names {
-		predictor, ok := predictors[name]
-		if !ok {
-			return fmt.Errorf("predictor %s not found in program", name)
-		}
+	searches := make([]*coproSearch, len(predictors))
+	for i, name := range slices.Sorted(maps.Keys(predictors)) {
+		predictor := predictors[name]
 		// The current prompt is always the first candidate, so it wins ties
 		// and optimization never returns a lower-scoring program.
 		original := PromptCandidate{Instruction: predictor.GetSignature().Instruction}
@@ -591,7 +557,7 @@ func (c *COPRO) evaluateCandidate(ctx context.Context, program core.Program, nam
 	}
 
 	candidateProgram := program.Clone()
-	predictor, ok := c.extractPredictors(candidateProgram)[name]
+	predictor, ok := namedPredictors(candidateProgram)[name]
 	if !ok {
 		return 0, fmt.Errorf("predictor %s not found in program", name)
 	}

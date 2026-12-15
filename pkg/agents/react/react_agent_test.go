@@ -860,6 +860,8 @@ answer: The user is Alice with ID 123
 
 	// Verify conversation history is passed to LLM
 	require.Len(t, capturedPrompts, 2, "Should have captured 2 prompts")
+	assert.Contains(t, capturedPrompts[1], "conversation_context", "the text loop must declare history (issue #198)")
+	assert.Equal(t, signature.Inputs, agent.module.GetSignature().Inputs, "history is not a caller input")
 
 	// Second prompt MUST contain history from iteration 1
 	assert.Contains(t, capturedPrompts[1], "Iteration 1", "Second prompt must contain iteration 1 history")
@@ -868,37 +870,4 @@ answer: The user is Alice with ID 123
 
 	mockLLM.AssertExpectations(t)
 	mockTool.AssertExpectations(t)
-}
-
-// TestReActAgent_ModuleHasConversationContextInput verifies that the underlying
-// ReAct module has conversation_context declared as an input field
-// (regression test for issue #198).
-func TestReActAgent_ModuleHasConversationContextInput(t *testing.T) {
-	mockLLM := new(testutil.MockLLM)
-
-	agent := NewReActAgent("context-test-agent", "Context Test Agent")
-
-	signature := core.NewSignature(
-		[]core.InputField{{Name: "query"}},
-		[]core.OutputField{{Field: core.NewField("answer")}},
-	)
-	err := agent.Initialize(mockLLM, signature)
-	require.NoError(t, err)
-
-	// Access the underlying module and check its signature
-	require.NotNil(t, agent.module, "Agent should have initialized module")
-
-	// Get the module's signature
-	moduleSig := agent.module.GetSignature()
-
-	// Verify conversation_context is in the input fields
-	found := false
-	for _, input := range moduleSig.Inputs {
-		if input.Name == "conversation_context" {
-			found = true
-			assert.NotEmpty(t, input.Description, "conversation_context should have a description")
-			break
-		}
-	}
-	assert.True(t, found, "conversation_context must be declared as an input field to prevent history loss (issue #198)")
 }

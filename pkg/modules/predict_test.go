@@ -2,6 +2,7 @@ package modules
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
 	"github.com/XiaoConstantine/dspy-go/pkg/interceptors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -292,12 +294,27 @@ func TestPredict_StructuredOutputDisablesDefaultXMLAndFallsBackToText(t *testing
 		predict := NewPredict(signature).WithStructuredOutput()
 		predict.SetLLM(mockLLM)
 
-		outputs, err := predict.Process(context.Background(), map[string]any{"question": "Capital?"})
+		applied := 0
+		outputs, err := predict.Process(t.Context(), question, func(*core.ModuleOptions) { applied++ })
 		require.NoError(t, err)
+		assert.Equal(t, 1, applied, "JSON fallback must reuse the call options")
 		assert.Equal(t, "Paris", outputs["answer"])
 		assert.Equal(t, "medium", outputs["confidence"])
 		assert.NotContains(t, outputs, "response")
 		mockBase.AssertExpectations(t)
+	})
+
+	t.Run("cancellation stops fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		model := &jsonCapablePredictLLM{MockLLM: new(testutil.MockLLM)}
+		model.On("GenerateWithJSON", mock.Anything, mock.Anything, mock.Anything).
+			Run(func(mock.Arguments) { cancel() }).Return(nil, context.Canceled).Once()
+		predict := NewPredict(signature).WithStructuredOutput()
+		predict.SetLLM(model)
+		_, err := predict.Process(ctx, question)
+		require.ErrorIs(t, err, context.Canceled)
+		model.AssertExpectations(t)
 	})
 }
 
@@ -329,6 +346,27 @@ func TestPredict_SetLLMUpdatesEmbeddedBaseModule(t *testing.T) {
 
 	assert.Same(t, mockLLM, predict.LLM)
 	assert.Same(t, mockLLM, predict.BaseModule.LLM)
+}
+
+func TestPredict_CloneIsolatesPromptState(t *testing.T) {
+	original := NewPredict(qaSignature("answer"))
+	original.SetDemos([]core.Example{{
+		Inputs:  map[string]any{"question": "Capital of France?"},
+		Outputs: map[string]any{"answer": "Paris"},
+	}})
+
+	candidate := original.Clone().(*Predict)
+	sig := candidate.GetSignature()
+	sig.Inputs[0].Description = "A geography question"
+	sig.Outputs[0].Prefix = "City:"
+	candidate.SetSignature(sig)
+	candidate.GetDemos()[0].Inputs["question"] = "Capital of Italy?"
+	candidate.GetDemos()[0].Outputs["answer"] = "Rome"
+
+	assert.Empty(t, original.GetSignature().Inputs[0].Description)
+	assert.Equal(t, "answer:", original.GetSignature().Outputs[0].Prefix)
+	assert.Equal(t, "Capital of France?", original.GetDemos()[0].Inputs["question"])
+	assert.Equal(t, "Paris", original.GetDemos()[0].Outputs["answer"])
 }
 
 func TestPredict_ClonePreservesEmbeddedLLM(t *testing.T) {
@@ -459,7 +497,11 @@ func TestPredict_WithStreamHandler(t *testing.T) {
 
 	// Create a handler to collect chunks
 	var chunks []string
+	done := 0
 	handler := func(chunk core.StreamChunk) error {
+		if chunk.Done {
+			done++
+		}
 		if !chunk.Done && chunk.Error == nil {
 			chunks = append(chunks, chunk.Content)
 		}
@@ -475,9 +517,280 @@ func TestPredict_WithStreamHandler(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, outputs)
 	assert.Greater(t, len(chunks), 0, "Should have received some chunks")
+	assert.Equal(t, 1, done)
 
 	// Verify the mock was called with streaming
 	mockLLM.AssertExpectations(t)
+}
+
+func TestPredict_DefaultStreamHandler(t *testing.T) {
+	stream := &scriptedLLM{replies: []string{"answer: Paris"}}
+	predict := NewPredict(qaSignature("answer")).WithTextOutput()
+	predict.SetLLM(stream)
+	var text string
+	predict.WithDefaultOptions(core.WithStreamHandler(func(chunk core.StreamChunk) error {
+		text += chunk.Content
+		return nil
+	}))
+	outputs, err := predict.Process(t.Context(), question)
+	require.NoError(t, err)
+	assert.Equal(t, "answer: Paris", text)
+	assert.Equal(t, "Paris", outputs["answer"])
+}
+
+func TestPredict_CacheUsesEffectiveGenerationOptions(t *testing.T) {
+	cache := interceptors.NewMemoryCache()
+	defer cache.Stop()
+	model := &scriptedLLM{replies: []string{"answer: default", "answer: zero", "answer: one", "answer: short"}}
+	p := NewPredict(qaSignature("answer")).WithTextOutput()
+	p.SetLLM(model)
+	p.SetInterceptors([]core.ModuleInterceptor{interceptors.CachingModuleInterceptor(cache, time.Hour)})
+	check := func(want string, opts ...core.Option) {
+		t.Helper()
+		out, err := p.Process(t.Context(), question, opts...)
+		require.NoError(t, err)
+		assert.Equal(t, want, out["answer"])
+	}
+	check("default")
+	p.WithDefaultOptions(core.WithGenerateOptions(core.WithTemperature(0)))
+	check("zero")
+	check("one", core.WithGenerateOptions(core.WithTemperature(1)))
+	p.WithDefaultOptions(core.WithGenerateOptions(core.WithTemperature(1)))
+	check("one")
+	check("short", core.WithGenerateOptions(core.WithMaxTokens(1)))
+	check("zero", core.WithGenerateOptions(core.WithTemperature(0)))
+	assert.Equal(t, 4, model.calls)
+}
+
+func TestPredict_CacheBypassesStreams(t *testing.T) {
+	cache := interceptors.NewMemoryCache()
+	defer cache.Stop()
+	model := &scriptedLLM{replies: []string{"answer: cached", "answer: first", "answer: second"}}
+	p := NewPredict(qaSignature("answer")).WithTextOutput()
+	p.SetLLM(model)
+	p.SetInterceptors([]core.ModuleInterceptor{interceptors.CachingModuleInterceptor(cache, time.Hour)})
+	_, err := p.Process(t.Context(), question)
+	require.NoError(t, err)
+	var text strings.Builder
+	stream := core.WithStreamHandler(func(chunk core.StreamChunk) error {
+		text.WriteString(chunk.Content)
+		return nil
+	})
+	_, err = p.Process(t.Context(), question, stream)
+	require.NoError(t, err)
+	assert.Equal(t, "answer: first", text.String())
+	text.Reset()
+	_, err = p.WithDefaultOptions(stream).Process(t.Context(), question)
+	require.NoError(t, err)
+	assert.Equal(t, "answer: second", text.String())
+	out, err := p.WithDefaultOptions().Process(t.Context(), question)
+	require.NoError(t, err)
+	assert.Equal(t, "cached", out["answer"])
+	assert.Equal(t, 3, model.calls)
+}
+
+func TestPredict_CacheUsesEffectiveModel(t *testing.T) {
+	cache := interceptors.NewMemoryCache()
+	defer cache.Stop()
+	p := NewPredict(qaSignature("answer")).WithTextOutput()
+	p.SetInterceptors([]core.ModuleInterceptor{interceptors.CachingModuleInterceptor(cache, time.Hour)})
+	newModel := func(id string) *testutil.MockLLM {
+		model := new(testutil.MockLLM)
+		model.On("ModelID").Return(id)
+		model.On("Generate", mock.Anything, mock.Anything, mock.Anything).Return(&core.LLMResponse{Content: "answer: " + id}, nil).Once()
+		return model
+	}
+	a, b := newModel("alpha"), newModel("beta")
+	for _, tc := range []struct {
+		local, runtime core.LLM
+		want           string
+	}{
+		{nil, a, "alpha"},
+		{nil, b, "beta"},
+		{nil, a, "alpha"},
+		{b, a, "beta"},
+	} {
+		p.SetLLM(tc.local)
+		ctx := core.WithRuntime(t.Context(), &core.Runtime{DefaultLLM: tc.runtime})
+		out, err := p.Process(ctx, question)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, out["answer"])
+	}
+	a.AssertExpectations(t)
+	b.AssertExpectations(t)
+}
+
+func TestPredict_CacheSeparatesOutputModes(t *testing.T) {
+	for _, order := range [][]string{{"text", "json"}, {"json", "text"}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			cache := interceptors.NewMemoryCache()
+			defer cache.Stop()
+			model := &jsonCapablePredictLLM{new(testutil.MockLLM)}
+			model.On("Generate", mock.Anything, mock.Anything, mock.Anything).Return(&core.LLMResponse{Content: "answer: text"}, nil).Once()
+			model.On("GenerateWithJSON", mock.Anything, mock.Anything, mock.Anything).Return(map[string]any{"answer": "json"}, nil).Once()
+			model.On("GenerateWithJSON", mock.Anything, mock.Anything, mock.Anything).Return(map[string]any{"answer": "strict"}, nil).Once()
+			sig := qaSignature("answer")
+			modes := map[string]*Predict{
+				"text":   NewPredict(sig).WithTextOutput(),
+				"json":   NewPredict(sig).WithStructuredOutput(),
+				"strict": NewPredict(sig).WithStructuredOutputConfig(interceptors.StructuredOutputConfig{StrictSchema: true, IncludeDescriptions: true}),
+			}
+			for range 2 {
+				for _, mode := range append(order, "strict") {
+					p := modes[mode]
+					p.SetLLM(model)
+					out, err := p.ProcessWithInterceptors(t.Context(), question, []core.ModuleInterceptor{interceptors.CachingModuleInterceptor(cache, time.Hour)})
+					require.NoError(t, err)
+					assert.Equal(t, mode, out["answer"])
+				}
+			}
+			model.AssertExpectations(t)
+		})
+	}
+}
+
+func TestOutputModeChangesPreserveInterceptors(t *testing.T) {
+	c := NewChainOfThought(qaSignature("answer"))
+	calls := 0
+	c.SetInterceptors([]core.ModuleInterceptor{func(_ context.Context, _ map[string]any, _ *core.ModuleInfo, _ core.ModuleHandler, _ ...core.Option) (map[string]any, error) {
+		calls++
+		return map[string]any{"answer": "cached"}, nil
+	}})
+	for i, change := range []func(){
+		func() { c.Predict.WithTextOutput() },
+		func() { c.Predict.WithStructuredOutput() },
+		func() { c.WithAdapter(jsonOnly()) },
+		func() { c.WithStructuredOutput() },
+		func() { c.Predict.SetXMLConfig(interceptors.DefaultXMLConfig()) },
+	} {
+		change()
+		require.Len(t, c.GetInterceptors(), 1)
+		out, err := c.Process(t.Context(), question)
+		require.NoError(t, err)
+		require.Equal(t, "cached", out["answer"])
+		require.Equal(t, i+1, calls)
+	}
+}
+
+func TestApplyXMLInterceptors_SelectsPredictionFormat(t *testing.T) {
+	for name, module := range map[string]core.InterceptableModule{
+		"text":    NewPredict(qaSignature("answer")).WithTextOutput(),
+		"xml":     NewChainOfThought(qaSignature("answer")),
+		"adapter": NewChainOfThought(qaSignature("answer")).WithAdapter(jsonOnly()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := new(testutil.MockLLM)
+			model.On("Generate", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				assert.Equal(t, 1, strings.Count(args.String(1), "Please format your response using the following XML structure"))
+			}).Return(&core.LLMResponse{Content: "<rationale>because</rationale><answer>Paris</answer>"}, nil).Once()
+			module.SetLLM(model)
+			calls := 0
+			module.SetInterceptors([]core.ModuleInterceptor{func(ctx context.Context, in map[string]any, _ *core.ModuleInfo, next core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
+				calls++
+				return next(ctx, in, opts...)
+			}})
+			for range 2 {
+				require.NoError(t, interceptors.ApplyXMLInterceptors(module, interceptors.DefaultXMLConfig()))
+			}
+			out, err := module.Process(t.Context(), question)
+			require.NoError(t, err)
+			assert.Equal(t, "Paris", out["answer"])
+			assert.Equal(t, 1, calls)
+			model.AssertExpectations(t)
+		})
+	}
+}
+
+func TestChainOfThought_XMLWithInterceptors(t *testing.T) {
+	c := NewChainOfThought(qaSignature("answer"))
+	model := new(testutil.MockLLM)
+	model.On("Generate", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		assert.Equal(t, 1, strings.Count(args.String(1), "Please format your response using the following XML structure"))
+	}).Return(&core.LLMResponse{Content: "<rationale>because</rationale><answer>Paris</answer>"}, nil)
+	c.SetLLM(model)
+	calls := 0
+	log := func(ctx context.Context, in map[string]any, _ *core.ModuleInfo, next core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
+		calls++
+		return next(ctx, in, opts...)
+	}
+	c.SetInterceptors(append(c.GetInterceptors(), log))
+	for _, chain := range [][]core.ModuleInterceptor{nil, {}, {log}, c.GetInterceptors()} {
+		out, err := c.ProcessWithInterceptors(t.Context(), question, chain)
+		require.NoError(t, err)
+		assert.Equal(t, "Paris", out["answer"])
+	}
+	assert.Equal(t, 3, calls)
+}
+
+func TestChainOfThought_CacheSeparatesReasoningConfig(t *testing.T) {
+	cache := interceptors.NewMemoryCache()
+	defer cache.Stop()
+	model := &jsonCapablePredictLLM{new(testutil.MockLLM)}
+	model.On("GenerateWithJSON", mock.Anything, mock.Anything, mock.Anything).
+		Return(map[string]any{"answer": "Paris", "reasoning": "capital"}, nil).Twice()
+	c := NewChainOfThought(qaSignature("answer"))
+	c.SetLLM(model)
+	for _, include := range []bool{true, false, true} {
+		config := interceptors.DefaultChainOfThoughtStructuredConfig()
+		config.IncludeReasoningInOutput = include
+		c.WithStructuredOutputConfig(config)
+		c.SetInterceptors([]core.ModuleInterceptor{interceptors.CachingModuleInterceptor(cache, time.Hour)})
+		out, err := c.Process(t.Context(), question)
+		require.NoError(t, err)
+		assert.Equal(t, "Paris", out["answer"])
+		_, present := out["reasoning"]
+		assert.Equal(t, include, present)
+	}
+	model.AssertExpectations(t)
+}
+
+func TestChainOfThought_CachedReasoning(t *testing.T) {
+	cache := interceptors.NewMemoryCache()
+	defer cache.Stop()
+	c := NewChainOfThought(qaSignature("answer")).WithAdapter(jsonOnly())
+	c.SetLLM(&scriptedLLM{replies: []string{`{"reasoning":"test","answer":"ok"}`}})
+	c.SetInterceptors([]core.ModuleInterceptor{interceptors.CachingModuleInterceptor(cache, time.Hour)})
+	ctx, calls := predtrace.Collect(t.Context(), map[core.Module]string{c.Predict: "cot"})
+	for range 2 {
+		out, err := c.Process(ctx, question)
+		require.NoError(t, err)
+		assert.Equal(t, "test", out["rationale"])
+	}
+	require.Len(t, calls(), 2)
+	for _, call := range calls() {
+		assert.Equal(t, map[string]any{"reasoning": "test", "answer": "ok"}, call.Outputs)
+	}
+}
+
+func TestPredict_MultimodalDemos(t *testing.T) {
+	image := core.NewImageBlock([]byte{1, 2, 3}, "image/png")
+	sig := qaSignature("answer")
+	sig.Inputs[0].Type = core.FieldTypeImage
+	model := new(testutil.MockLLM)
+	check := func(args mock.Arguments) {
+		blocks := args.Get(1).([]core.ContentBlock)
+		assert.Contains(t, blocks, image)
+		var text strings.Builder
+		for _, block := range blocks {
+			if block.Type == core.FieldTypeImage {
+				break
+			}
+			text.WriteString(block.Text)
+		}
+		assert.Contains(t, text.String(), "answer: green")
+	}
+	model.On("GenerateWithContent", mock.Anything, mock.Anything, mock.Anything).Run(check).Return(&core.LLMResponse{Content: "answer: blue"}, nil).Once()
+	model.On("StreamGenerateWithContent", mock.Anything, mock.Anything, mock.Anything).Run(check).
+		Return(&testutil.MockStreamConfig{Content: "answer: blue"}, nil).Once()
+	predict := NewPredict(sig).WithTextOutput()
+	predict.SetLLM(model)
+	predict.SetDemos([]core.Example{{Inputs: map[string]any{"question": core.NewImageBlock([]byte{7}, "image/png")}, Outputs: map[string]any{"answer": "green"}}})
+	_, err := predict.Process(t.Context(), map[string]any{"question": image})
+	require.NoError(t, err)
+	outputs, err := predict.Process(t.Context(), map[string]any{"question": image}, core.WithStreamHandler(func(core.StreamChunk) error { return nil }))
+	require.NoError(t, err)
+	assert.Equal(t, "blue", outputs["answer"])
+	model.AssertExpectations(t)
 }
 
 func TestParseJSONResponse(t *testing.T) {
@@ -672,6 +985,53 @@ func TestPredictTypedWithValidation(t *testing.T) {
 
 	// Verify that the mock was called as expected
 	mockLLM.AssertExpectations(t)
+}
+
+func TestTypedPredictionUsesSignatureNamesAndChecksPresence(t *testing.T) {
+	type In struct {
+		Question string
+		Retry    bool `dspy:",required"`
+	}
+	type Out struct {
+		Answer string
+		OK     bool `dspy:"accepted,required"`
+		Count  int  `dspy:",required"`
+		Note   *string
+	}
+	p := NewTypedPredict[In, Out]()
+	result := map[string]any{"answer": "Paris", "accepted": false, "count": 0}
+	p.SetInterceptors([]core.ModuleInterceptor{func(_ context.Context, in map[string]any, _ *core.ModuleInfo, _ core.ModuleHandler, _ ...core.Option) (map[string]any, error) {
+		require.Equal(t, map[string]any{"question": "Capital?", "retry": false}, in)
+		return result, nil
+	}})
+	q := In{Question: "Capital?"}
+	out, err := p.ProcessTypedWithValidation[In, Out](t.Context(), q)
+	require.NoError(t, err)
+	assert.Equal(t, Out{Answer: "Paris"}, out)
+	for _, note := range []string{"hello", ""} {
+		result["note"] = note
+		out, err = p.ProcessTypedWithValidation[In, Out](t.Context(), q)
+		require.NoError(t, err)
+		assert.Equal(t, &note, out.Note)
+	}
+	delete(result, "note")
+
+	type Required struct {
+		Answer string `dspy:",required"`
+	}
+	result["answer"] = ""
+	_, err = p.ProcessTypedWithValidation[In, Required](t.Context(), q)
+	require.ErrorContains(t, err, "required output field 'answer' cannot be empty")
+	result["count"] = "not a number"
+	_, err = p.ProcessTypedWithValidation[In, Out](t.Context(), q)
+	var conversion *errors.Error
+	require.ErrorAs(t, err, &conversion)
+	assert.Equal(t, errors.InvalidResponse, conversion.Code())
+	assert.Equal(t, "Predict", conversion.Fields()["module"])
+	result["count"] = 0
+	delete(result, "accepted")
+	_, err = p.ProcessTypedWithValidation[In, Out](t.Context(), q)
+	require.ErrorContains(t, err, "accepted")
 }
 
 func TestPredictTypedWithValidation_InvalidInput(t *testing.T) {
@@ -980,31 +1340,48 @@ func TestPredict_XMLOutputIntegration(t *testing.T) {
 	mockLLM.AssertExpectations(t)
 }
 
+func TestPredictExplicitXMLInterceptorOverridesDefault(t *testing.T) {
+	llm := newReplyLLM(t, "<response><final>Paris</final><confidence>high</confidence></response>",
+		"<response><answer>Rome</answer><confidence>high</confidence></response>")
+	p := NewPredict(qaSignature("answer", "confidence"))
+	p.SetLLM(llm)
+	config := interceptors.StrictXMLConfig().WithCustomTag("answer", "final")
+	p.SetInterceptors([]core.ModuleInterceptor{interceptors.XMLModuleInterceptor(config)})
+	out, err := p.Process(t.Context(), question)
+	require.NoError(t, err)
+	assert.Equal(t, "Paris", out["answer"])
+	assert.Equal(t, 1, strings.Count(llm.prompts[0], "Please format your response using"))
+	assert.Contains(t, llm.prompts[0], "<final>")
+	assert.NotContains(t, llm.prompts[0], "<answer>")
+
+	p.ClearInterceptors()
+	out, err = p.Process(t.Context(), question)
+	require.NoError(t, err)
+	assert.Equal(t, "Rome", out["answer"])
+	assert.Contains(t, llm.prompts[1], "<answer>")
+	assert.NotContains(t, llm.prompts[1], "<final>")
+}
+
 func TestPredict_XMLOutputClone(t *testing.T) {
-	// Test that XML configuration is properly cloned
-	signature := core.NewSignature(
-		[]core.InputField{{Name: "input"}},
-		[]core.OutputField{{Field: core.NewField("output")}},
-	)
-
-	xmlConfig := interceptors.DefaultXMLConfig().WithMaxSize(512)
-	original := NewPredict(signature).WithXMLOutput(xmlConfig)
-
-	// Clone the module
+	config := interceptors.DefaultXMLConfig().WithCustomTag("answer", "city").WithFallback(false)
+	original := NewPredict(qaSignature("answer")).WithXMLOutput(config)
+	original.SetLLM(newReplyLLM(t, "<city>Paris</city>", "<city>Rome</city>", "<capital>Oslo</capital>", "<city>Berlin</city>"))
 	cloned := original.Clone().(*Predict)
 
-	// Verify XML configuration is preserved
-	assert.True(t, cloned.IsXMLModeEnabled())
-	assert.NotNil(t, cloned.GetXMLConfig())
-	assert.Equal(t, int64(512), cloned.GetXMLConfig().MaxSize)
-
-	// Verify they are separate instances (deep copy)
-	assert.NotSame(t, original.GetXMLConfig(), cloned.GetXMLConfig())
-
-	// Modify original config to verify independence
-	original.xmlConfig.MaxSize = 1024
-	assert.Equal(t, int64(1024), original.GetXMLConfig().MaxSize)
-	assert.Equal(t, int64(512), cloned.GetXMLConfig().MaxSize) // Should remain unchanged
+	check := func(p *Predict, want string) {
+		t.Helper()
+		out, err := p.Process(t.Context(), question)
+		require.NoError(t, err)
+		require.Equal(t, want, out["answer"])
+	}
+	config.CustomTags["answer"] = "ignored"
+	check(original, "Paris")
+	next := original.GetXMLConfig()
+	next.CustomTags["answer"] = "capital"
+	check(original, "Rome")
+	original.SetXMLConfig(*next)
+	check(original, "Oslo")
+	check(cloned, "Berlin")
 }
 
 func TestPredict_XMLOutputBackwardCompatibility(t *testing.T) {
@@ -1064,11 +1441,10 @@ func TestPredict_XMLModeBypassesParsing(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, outputs)
 
-	// The key point is that XML mode enabled interceptors, which bypass traditional parsing
-	// This test verifies the flow works (the exact output format depends on interceptor implementation)
+	assert.Equal(t, "output: XML interceptor processed result", outputs["response"])
 	assert.True(t, predict.IsXMLModeEnabled(), "XML mode should be enabled")
 	assert.NotNil(t, predict.GetXMLConfig(), "XML config should be present")
-	assert.Greater(t, len(predict.GetInterceptors()), 0, "Interceptors should be configured")
+	assert.Empty(t, predict.GetInterceptors())
 
 	mockLLM.AssertExpectations(t)
 }
@@ -1171,7 +1547,7 @@ func TestPredict_XMLMode_ToggleMode(t *testing.T) {
 	predict.WithXMLOutput(interceptors.DefaultXMLConfig())
 	assert.True(t, predict.IsXMLModeEnabled())
 	assert.NotNil(t, predict.GetXMLConfig())
-	assert.Greater(t, len(predict.GetInterceptors()), 0, "Should have XML interceptors")
+	assert.Empty(t, predict.GetInterceptors())
 
 	// Switch back to text mode
 	predict.WithTextOutput()

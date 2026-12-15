@@ -14,6 +14,7 @@ import (
 	"github.com/XiaoConstantine/dspy-go/pkg/cache"
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	dspyerrors "github.com/XiaoConstantine/dspy-go/pkg/errors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/XiaoConstantine/dspy-go/pkg/tools"
 	models "github.com/XiaoConstantine/mcp-go/pkg/model"
 	"github.com/stretchr/testify/assert"
@@ -243,16 +244,14 @@ func TestChainOfThought_AdapterOutputsAlsoCarryRationale(t *testing.T) {
 		cot.SetLLM(llm)
 		assert.Equal(t, "rationale", cot.GetSignature().Outputs[0].Name)
 
-		var recorded map[string]any
-		ctx := WithPredictionObserver(context.Background(), func(_ *Predict, _, outputs map[string]any) {
-			recorded = outputs
-		})
+		ctx, calls := predtrace.Collect(t.Context(), map[core.Module]string{cot.Predict: "cot"})
 		outputs, err := cot.Process(ctx, question)
 		require.NoError(t, err)
 		assert.Equal(t, "because", outputs["rationale"])
 		assert.Equal(t, "Paris", outputs["answer"])
 		assert.NotContains(t, outputs, "reasoning", "the default path gains no key")
-		assert.Equal(t, outputs, recorded)
+		require.Len(t, calls(), 1)
+		assert.Equal(t, outputs, calls()[0].Outputs)
 		assert.Contains(t, llm.prompts[0], "rationale")
 		assert.NotContains(t, llm.prompts[0], "reasoning:")
 	})
@@ -263,14 +262,12 @@ func TestChainOfThought_AdapterOutputsAlsoCarryRationale(t *testing.T) {
 		cot.SetLLM(llm)
 		require.Equal(t, "reasoning", cot.GetSignature().Outputs[0].Name)
 
-		var recorded map[string]any
-		ctx := WithPredictionObserver(context.Background(), func(_ *Predict, _, outputs map[string]any) {
-			recorded = outputs
-		})
+		ctx, calls := predtrace.Collect(t.Context(), map[core.Module]string{cot.Predict: "cot"})
 		outputs, err := cot.Process(ctx, question)
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"reasoning": "because", "rationale": "because", "answer": "Paris"}, outputs)
-		assert.NotContains(t, recorded, "rationale", "recorded demonstrations keep only the declared field")
+		require.Len(t, calls(), 1)
+		assert.NotContains(t, calls()[0].Outputs, "rationale", "recorded demonstrations keep only the declared field")
 
 		cot.SetSignature(qaSignature("answer", "confidence"))
 		assert.Equal(t, "reasoning", cot.GetSignature().Outputs[0].Name)
@@ -393,12 +390,34 @@ func TestReActWithAdapter_SubmitsEveryOutputFieldThroughTheToolLoop(t *testing.T
 		react := NewReAct(qaSignature("answer", "confidence"), registry, 4).WithAdapter(adapters.NewXMLAdapter())
 		react.SetLLM(model)
 
-		outputs, trace, err := react.ProcessWithTrace(context.Background(), question)
+		ctx, calls := predtrace.Collect(t.Context(), map[core.Module]string{react.Predict: "agent"})
+		outputs, trace, err := react.ProcessWithTrace(ctx, question)
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"answer": "Paris", "confidence": "high"}, outputs)
+		assert.Equal(t, []predtrace.Call{{Name: "agent", Signature: react.GetSignature(), Inputs: question, Outputs: outputs}}, calls())
 		assert.Equal(t, []any{"capital of France"}, searched)
 		assert.Equal(t, "submit", trace.TerminationCause)
 		assert.Len(t, model.requests, 2)
+	})
+
+	t.Run("submit uses the live fields and optimized instruction", func(t *testing.T) {
+		model := newModel(call("submit", map[string]any{"city": "Paris", "source": "atlas"}))
+		react := NewReAct(qaSignature("city").WithInstruction("Original task"), registry, 1).WithAdapter(adapters.NewXMLAdapter())
+		live := react.GetSignature()
+		assert.Equal(t, "Original task", live.Instruction)
+		live.Outputs = append(live.Outputs, core.OutputField{Field: core.NewField("source")})
+		react.SetSignature(live)
+		react.Predict.SetSignature(live.WithInstruction("Cite the atlas. " + live.Instruction))
+		react.SetLLM(model)
+
+		outputs, err := react.Clone().Process(t.Context(), question)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"city": "Paris", "source": "atlas"}, outputs)
+		require.Len(t, model.requests, 1)
+		system := model.requests[0].Messages[0].Content[0].Text
+		assert.Contains(t, system, "Cite the atlas. Original task")
+		assert.NotContains(t, system, "CRITICAL REASONING RULES")
+		assert.NotContains(t, system, "conversation_context")
 	})
 
 	t.Run("a submit that omits a field is an error, not an empty field", func(t *testing.T) {
@@ -406,8 +425,11 @@ func TestReActWithAdapter_SubmitsEveryOutputFieldThroughTheToolLoop(t *testing.T
 		react := NewReAct(qaSignature("answer", "confidence"), registry, 1).WithAdapter(adapters.NewXMLAdapter())
 		react.SetLLM(model)
 
-		outputs, err := react.Process(context.Background(), question)
+		ctx, calls := predtrace.Collect(t.Context(), map[core.Module]string{react.Predict: "agent"})
+		outputs, err := react.Process(ctx, question)
+		assert.Empty(t, calls())
 		assert.Nil(t, outputs)
 		require.ErrorIs(t, err, dspyerrors.ErrParseFailed)
+		assert.NotContains(t, model.requests[0].Messages[0].Content[0].Text, "CRITICAL REASONING RULES")
 	})
 }

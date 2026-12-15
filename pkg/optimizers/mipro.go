@@ -117,14 +117,12 @@ func (g *InstructionGenerator) GenerateCandidates(
 	demos []core.Example,
 ) (map[int][]string, error) {
 	candidates := make(map[int][]string)
-	modules := program.GetModules() // Get ordered slice of modules
-
-	for i, module := range modules {
+	for i, target := range instructionTargets(program) {
 		moduleInstructions := make([]string, g.MaxCandidates)
 
 		// Generate candidates for this module
 		for j := 0; j < g.MaxCandidates; j++ {
-			instruction, err := g.generateSingleCandidate(ctx, module, demos, j)
+			instruction, err := g.generateSingleCandidate(ctx, target.Predict, demos, j)
 			if err != nil {
 				return nil, fmt.Errorf("failed to generate candidate %d for module %d: %w", j, i, err)
 			}
@@ -538,12 +536,8 @@ func (m *MIPRO) resetCompileState() {
 
 // compileSearchConfig sizes the search space to the program being compiled.
 func (m *MIPRO) compileSearchConfig(program core.Program) SearchConfig {
-	numModules := len(program.Modules)
-	if numModules == 0 {
-		numModules = m.config.NumModules
-	}
 	config := SearchConfig{
-		ParamSpace:  m.paramSpace(numModules),
+		ParamSpace:  m.paramSpace(len(instructionTargets(program))),
 		MaxTrials:   m.config.NumTrials,
 		Seed:        m.config.Seed,
 		Constraints: make(map[string]any, len(m.searchConfig.Constraints)),
@@ -563,7 +557,7 @@ func (m *MIPRO) Compile(
 	dataset core.Dataset,
 	metric core.Metric,
 ) (core.Program, error) {
-	scorer, err := m.prepareCompile(ctx, program, serializeMetric(metric))
+	working, scorer, err := m.prepareCompile(ctx, program, serializeMetric(metric))
 	if err != nil {
 		return program, err
 	}
@@ -571,7 +565,7 @@ func (m *MIPRO) Compile(
 	if err != nil {
 		return program, fmt.Errorf("failed to materialize dataset: %w", err)
 	}
-	return m.compileExamples(ctx, program, examples, scorer)
+	return m.compileExamples(ctx, program, working, examples, scorer)
 }
 
 // CompileExamples optimizes a program from materialized, read-only examples.
@@ -581,11 +575,7 @@ func (m *MIPRO) CompileExamples(
 	examples []core.Example,
 	metric core.Metric,
 ) (core.Program, error) {
-	scorer, err := m.prepareCompile(ctx, program, serializeMetric(metric))
-	if err != nil {
-		return program, err
-	}
-	return m.compileExamples(ctx, program, examples, scorer)
+	return m.CompileWithScorer(ctx, program, examples, serializeMetric(metric))
 }
 
 // CompileWithScorer optimizes a program from materialized, read-only examples. It
@@ -598,11 +588,11 @@ func (m *MIPRO) CompileWithScorer(
 	examples []core.Example,
 	scorer core.Scorer,
 ) (core.Program, error) {
-	scorer, err := m.prepareCompile(ctx, program, scorer)
+	working, scorer, err := m.prepareCompile(ctx, program, scorer)
 	if err != nil {
 		return program, err
 	}
-	return m.compileExamples(ctx, program, examples, scorer)
+	return m.compileExamples(ctx, program, working, examples, scorer)
 }
 
 // miproMetricScorer adapts a constructor metric, one call at a time.
@@ -613,59 +603,60 @@ func miproMetricScorer(metric miproMetric) core.Scorer {
 }
 
 // prepareCompile falls back to the constructor metric when scorer is nil.
-func (m *MIPRO) prepareCompile(ctx context.Context, program core.Program, scorer core.Scorer) (core.Scorer, error) {
+func (m *MIPRO) prepareCompile(ctx context.Context, program core.Program, scorer core.Scorer) (core.Program, core.Scorer, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return program, nil, err
 	}
 
 	if scorer == nil && m.metric != nil {
 		scorer = miproMetricScorer(m.metric)
 	}
 	if scorer == nil {
-		return nil, fmt.Errorf("MIPRO requires a metric function")
+		return program, nil, fmt.Errorf("MIPRO requires a metric function")
 	}
 
+	// Cloning can turn repeated slots into independently tunable predictors.
+	working, err := cloneForOptimization(program, predictorLeaves)
+	if err != nil {
+		return program, nil, err
+	}
 	m.resetCompileState()
-	if err := m.searchStrategy.Initialize(m.compileSearchConfig(program)); err != nil {
-		return nil, fmt.Errorf("failed to initialize search strategy: %w", err)
+	if err := m.searchStrategy.Initialize(m.compileSearchConfig(working)); err != nil {
+		return program, nil, fmt.Errorf("failed to initialize search strategy: %w", err)
 	}
 	m.logger.Info(ctx, "Starting MIPRO optimization with configuration: %+v", m.config)
 	m.teacherStudent.reset()
-	return scorer, nil
+	return working, scorer, nil
 }
 
 func (m *MIPRO) compileExamples(
 	ctx context.Context,
-	program core.Program,
+	original, working core.Program,
 	examples []core.Example,
 	scorer core.Scorer,
 ) (core.Program, error) {
-	if err := requireRebindableProgram(program); err != nil {
-		return program, err
-	}
-
 	// Step 1: Set aside examples for demonstrations, so that no candidate is
 	// scored on an example it was shown.
 	demoPool, examples := m.splitExamples(examples)
 	demos, err := m.generateDemonstrations(ctx, demoPool)
 	if err != nil {
-		return program, fmt.Errorf("failed to generate demonstrations: %w", err)
+		return original, fmt.Errorf("failed to generate demonstrations: %w", err)
 	}
 
 	// Step 2: Generate instruction candidates. Choice 0 is each module's
 	// current instruction, so the search can keep it.
-	instructions, err := m.instructionGenerator.GenerateCandidates(ctx, program, demos)
+	instructions, err := m.instructionGenerator.GenerateCandidates(ctx, working, demos)
 	if err != nil {
-		return program, fmt.Errorf("failed to generate instructions: %w", err)
+		return original, fmt.Errorf("failed to generate instructions: %w", err)
 	}
-	for i, module := range program.GetModules() {
+	for i, module := range instructionTargets(working) {
 		instructions[i] = append([]string{module.GetSignature().Instruction}, instructions[i]...)
 	}
 
 	// Step 3: Search instruction and demonstration choices.
-	bestProgram, err := m.runOptimizationLoop(ctx, program, examples, demos, instructions, scorer)
+	bestProgram, err := m.runOptimizationLoop(ctx, working, examples, demos, instructions, scorer)
 	if err != nil {
-		return program, fmt.Errorf("optimization failed: %w", err)
+		return original, fmt.Errorf("optimization failed: %w", err)
 	}
 	return bestProgram, nil
 }
@@ -852,7 +843,7 @@ func (m *MIPRO) updateOptimizationState(params map[string]any, score float64, pr
 
 func (m *MIPRO) extractAndStorePatterns(program core.Program) {
 	// Analyze program structure and extract successful patterns
-	for _, module := range program.GetModules() {
+	for _, module := range instructionTargets(program) {
 		signature := module.GetSignature()
 		if signature.Instruction != "" {
 			m.state.SuccessfulPatterns = append(m.state.SuccessfulPatterns, signature.Instruction)
@@ -907,17 +898,17 @@ func (m *MIPRO) createCandidateProgram(
 		return int(index)
 	}
 	newProgram := baseProgram.Clone()
-	for i, module := range newProgram.GetModules() {
+	for i, target := range instructionTargets(newProgram) {
 		candidates := instructions[i]
 		if idx := choice(fmt.Sprintf("module_%d_instruction", i)); idx >= 0 && idx < len(candidates) && candidates[idx] != "" {
-			module.SetSignature(module.GetSignature().WithInstruction(candidates[idx]))
+			target.SetSignature(target.GetSignature().WithInstruction(candidates[idx]))
 		}
-		if idx := choice(fmt.Sprintf("module_%d_demos", i)); idx > 0 && idx < len(demoSets) && len(demoSets[idx]) > 0 {
-			for _, predictor := range demoPredictors(module) {
-				if demos := demosForPredictor(predictor.GetSignature(), demoSets[idx]); len(demos) > 0 {
-					predictor.SetDemos(demos)
-				}
-			}
+		idx := choice(fmt.Sprintf("module_%d_demos", i))
+		if idx <= 0 || idx >= len(demoSets) {
+			continue
+		}
+		if demos := demosForPredictor(target.GetSignature(), demoSets[idx]); len(demos) > 0 {
+			target.SetDemos(demos)
 		}
 	}
 	return newProgram
@@ -927,7 +918,7 @@ func (m *MIPRO) createCandidateProgram(
 // can render from labeled program examples: one for each example that carries
 // all of its input fields and at least one of its output fields, holding only
 // those fields. A predictor in the middle of a program reads its inputs from the
-// example's outputs, and any other field would render as "<nil>" in its prompt.
+// example's outputs.
 func demosForPredictor(signature core.Signature, examples []core.Example) []core.Example {
 	value := func(example core.Example, name string) (any, bool) {
 		if v, ok := example.Inputs[name]; ok {

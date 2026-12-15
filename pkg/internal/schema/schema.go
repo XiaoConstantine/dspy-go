@@ -9,6 +9,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"strconv"
@@ -20,6 +21,23 @@ import (
 )
 
 const compiledSchemaURL = "https://dspy-go.invalid/output-schema.json"
+
+// TransformJSONResult preserves extra fields in legacy JSON mode. Missing
+// fields become empty strings unless strict mode requires an error.
+func TransformJSONResult(result map[string]any, signature core.Signature, strict bool) (map[string]any, error) {
+	output := make(map[string]any, len(result))
+	maps.Copy(output, result)
+	for _, field := range signature.Outputs {
+		if _, ok := output[field.Name]; ok {
+			continue
+		}
+		if strict {
+			return nil, fmt.Errorf("missing required field '%s' in JSON response", field.Name)
+		}
+		output[field.Name] = ""
+	}
+	return output, nil
+}
 
 // CompiledSchema is an ordered JSON Schema compiled from a Signature's outputs.
 type CompiledSchema struct {

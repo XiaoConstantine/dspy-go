@@ -233,14 +233,6 @@ type outputCounts struct {
 	fallbacks, promptTokens, completionTokens int
 }
 
-func (c *outputCounts) recordFallback(used bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if used {
-		c.fallbacks++
-	}
-}
-
 func (c *outputCounts) recordTokens(usage *core.TokenUsage) {
 	if usage == nil {
 		return
@@ -381,18 +373,18 @@ func (oc *OptimizerComparison) TestBaseline(ctx context.Context, dataset []core.
 		predictor.SetLLM(recorder)
 	}
 
-	// Count the calls that needed the adapter's fallback request.
-	ctx = modules.WithPredictionTraceObserver(ctx, func(_ *modules.Predict, _, _ map[string]any, meta modules.PredictionTraceMeta) {
-		counts.recordFallback(meta.FallbackUsed)
-	})
-
 	startTime := time.Now()
 	totalScore := 0.0
 	examples := make([]map[string]interface{}, 0, len(dataset))
 	for _, example := range dataset {
 		// A fresh execution state per call, so its token usage is this call's.
-		callCtx := core.WithExecutionState(ctx)
+		callCtx := core.WithFreshExecutionState(ctx)
 		prediction, err := predictor.Process(callCtx, example.Inputs)
+		for _, span := range core.CollectSpans(callCtx) {
+			if span.Annotations["fallback_used"] == true {
+				counts.fallbacks++
+			}
+		}
 		outcome := counts.recordCall(signature, prediction, err)
 		counts.recordTokens(core.GetExecutionState(callCtx).GetTokenUsage())
 		score := 0.0
@@ -435,17 +427,7 @@ func (oc *OptimizerComparison) TestBootstrapFewShot(ctx context.Context, dataset
 	predictor := oc.newPredictor(signature)
 	counts := &outputCounts{}
 
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{
-			"predictor": predictor,
-		},
-		func(bound map[string]core.Module) func(context.Context, map[string]interface{}) (map[string]interface{}, error) {
-			predictor := bound["predictor"]
-			return func(ctx context.Context, inputs map[string]interface{}) (map[string]interface{}, error) {
-				return predictor.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("predictor", predictor)
 
 	// Split dataset - handle small datasets properly
 	datasetSize := len(dataset)
@@ -524,17 +506,7 @@ func (oc *OptimizerComparison) TestMIPRO(ctx context.Context, dataset []core.Exa
 	predictor := oc.newPredictor(signature)
 	counts := &outputCounts{}
 
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{
-			"predictor": predictor,
-		},
-		func(bound map[string]core.Module) func(context.Context, map[string]interface{}) (map[string]interface{}, error) {
-			predictor := bound["predictor"]
-			return func(ctx context.Context, inputs map[string]interface{}) (map[string]interface{}, error) {
-				return predictor.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("predictor", predictor)
 
 	// Split dataset - handle small datasets properly
 	datasetSize := len(dataset)
@@ -609,17 +581,7 @@ func (oc *OptimizerComparison) TestCOPRO(ctx context.Context, dataset []core.Exa
 	predictor := oc.newPredictor(signature)
 	counts := &outputCounts{}
 
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{
-			"predictor": predictor,
-		},
-		func(bound map[string]core.Module) func(context.Context, map[string]interface{}) (map[string]interface{}, error) {
-			predictor := bound["predictor"]
-			return func(ctx context.Context, inputs map[string]interface{}) (map[string]interface{}, error) {
-				return predictor.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("predictor", predictor)
 
 	// Split dataset - handle small datasets properly
 	datasetSize := len(dataset)
@@ -695,17 +657,7 @@ func (oc *OptimizerComparison) TestSIMBA(ctx context.Context, dataset []core.Exa
 	predictor := oc.newPredictor(signature)
 	counts := &outputCounts{}
 
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{
-			"predictor": predictor,
-		},
-		func(bound map[string]core.Module) func(context.Context, map[string]interface{}) (map[string]interface{}, error) {
-			predictor := bound["predictor"]
-			return func(ctx context.Context, inputs map[string]interface{}) (map[string]interface{}, error) {
-				return predictor.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("predictor", predictor)
 
 	// Split dataset - handle small datasets properly
 	datasetSize := len(dataset)
@@ -781,17 +733,7 @@ func (oc *OptimizerComparison) TestGEPA(ctx context.Context, dataset []core.Exam
 	predictor := oc.newPredictor(signature)
 	counts := &outputCounts{}
 
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{
-			"predictor": predictor,
-		},
-		func(bound map[string]core.Module) func(context.Context, map[string]interface{}) (map[string]interface{}, error) {
-			predictor := bound["predictor"]
-			return func(ctx context.Context, inputs map[string]interface{}) (map[string]interface{}, error) {
-				return predictor.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("predictor", predictor)
 
 	// Split dataset - handle small datasets properly
 	datasetSize := len(dataset)

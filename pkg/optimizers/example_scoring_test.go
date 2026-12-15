@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand"
 	"sync"
 	"testing"
 	"time"
@@ -542,8 +543,15 @@ func TestGEPAEvaluationFailures(t *testing.T) {
 		baseline := &GEPACandidate{ID: "baseline", ModuleName: "alpha", Instruction: "alpha"}
 		// The proposal scores 2 on the two examples it finished; the baseline
 		// scores 0 on all four.
-		accepted := gepa.acceptCandidateProposalWithAdapter(ctx, baseline, better(), adapter, nil)
-		assert.Same(t, baseline, accepted)
+		gepa.rng = rand.New(rand.NewSource(1))
+		gepa.reflectionLLM = &gepaLoopLLM{generate: func(string) (*core.LLMResponse, error) {
+			return &core.LLMResponse{Content: "better"}, nil
+		}}
+		gepa.state.PopulationHistory = []*Population{{Candidates: []*GEPACandidate{baseline}}}
+		gepa.runCandidateIteration(ctx, adapter, adapter)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.Len(t, gepa.CurrentPopulation().Candidates, 1)
+		assert.Equal(t, baseline.ID, gepa.CurrentPopulation().Candidates[0].ID)
 	})
 }
 

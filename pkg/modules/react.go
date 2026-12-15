@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
 	"github.com/XiaoConstantine/dspy-go/pkg/interceptors"
 	"github.com/XiaoConstantine/dspy-go/pkg/internal/agentloop"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/XiaoConstantine/dspy-go/pkg/logging"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
@@ -31,36 +33,22 @@ type ReAct struct {
 	MaxIters  int
 	XMLConfig *interceptors.XMLConfig // Optional XML config for enhanced parsing
 
-	// adapter is set by WithAdapter; originalSignature is the caller's
-	// signature, whose outputs become the arguments of the submit tool.
-	adapter           core.Adapter
-	originalSignature core.Signature
+	adapter core.Adapter
 }
 
-// NewReAct creates a new ReAct module.
-// It takes a signature (which it modifies), a tool registry pointer, and max iterations.
+// NewReAct keeps the task signature independent of the text loop's protocol.
+// The text loop uses only demonstrations with both thought and action outputs.
+// Task-only examples remain available to the native tool-calling loop.
 func NewReAct(signature core.Signature, registry *tools.InMemoryToolRegistry, maxIters int) *ReAct {
-	// Create the ReAct instance first so we can call the instance method
-	react := &ReAct{
-		Registry:          registry,
-		MaxIters:          maxIters,
-		originalSignature: signature,
+	react := &ReAct{Registry: registry, MaxIters: maxIters}
+	if len(signature.Outputs) == 0 {
+		signature.Outputs = []core.OutputField{{Field: core.NewField("answer")}}
 	}
-
-	// Now modify the signature using the instance method
-	modifiedSignature := react.appendReActFields(signature)
-
-	predict := NewPredict(modifiedSignature).WithTextOutput() // Explicitly use text output for ReAct
-
-	// Create fallback extraction module
-	// This module takes the original inputs + trajectory and produces the original outputs
-	extractSignature := createExtractSignature(signature)
-	extract := NewChainOfThought(extractSignature)
-
-	react.BaseModule = *core.NewModule(modifiedSignature)
-	react.Predict = predict
-	react.Extract = extract
-
+	signature.Instruction = strings.TrimPrefix(signature.Instruction, reactInstructionPrefix)
+	react.BaseModule = *core.NewModule(signature)
+	react.Predict = NewPredict(signature).WithTextOutput()
+	react.Predict.legacyInstructionPrefix = reactInstructionPrefix
+	react.Extract = NewChainOfThought(createExtractSignature(signature))
 	return react
 }
 
@@ -129,6 +117,17 @@ func (r *ReAct) ProcessWithTrace(ctx context.Context, inputs map[string]any, opt
 		}
 	}
 
+	// Format a call-local copy while tracing the trainable predictor.
+	step := *r.Predict
+	step.Signature = r.appendReActFields(r.GetSignature())
+	// Task labels can demonstrate a native submission, but not a text step.
+	step.Demos = nil
+	for _, demo := range r.Predict.Demos {
+		if demo.Outputs["thought"] != nil && demo.Outputs["action"] != nil {
+			step.Demos = append(step.Demos, demo)
+		}
+	}
+
 	// Create working state that we'll update through iterations
 	state := make(map[string]any)
 	for k, v := range inputs {
@@ -153,7 +152,7 @@ func (r *ReAct) ProcessWithTrace(ctx context.Context, inputs map[string]any, opt
 
 		// --- Predict Step ---
 		logger.Debug(ctx, "Sending prediction request in iteration %d", i+1)
-		prediction, err := r.Predict.Process(ctx, state, opts...)
+		prediction, err := r.Predict.runPrediction(ctx, state, &step, step.processCore, nil, opts...)
 		if err != nil {
 			logger.Error(ctx, "Prediction error in iteration %d: %v", i+1, err)
 			span.WithError(err)
@@ -216,7 +215,7 @@ func (r *ReAct) ProcessWithTrace(ctx context.Context, inputs map[string]any, opt
 			trace.Steps = append(trace.Steps, step)
 			trace.ProcessingTime = time.Since(startTime)
 			trace.TerminationCause = "finish"
-			if err := r.missingOutputsError(r.finishSignature(), prediction); err != nil {
+			if err := r.missingOutputsError(prediction); err != nil {
 				trace.Error = err.Error()
 				return nil, trace, err
 			}
@@ -265,8 +264,7 @@ func (r *ReAct) ProcessWithTrace(ctx context.Context, inputs map[string]any, opt
 	trace.ProcessingTime = time.Since(startTime)
 	trace.TerminationCause = "max_iterations"
 	if err == nil {
-		// The Extract module answers the signature ReAct was built with.
-		err = r.missingOutputsError(r.originalSignature, result)
+		err = r.missingOutputsError(result)
 	}
 	if err != nil {
 		trace.Error = err.Error()
@@ -279,11 +277,11 @@ func (r *ReAct) ProcessWithTrace(ctx context.Context, inputs map[string]any, opt
 // missingOutputsError enforces the output contract on the text loop once an
 // adapter is chosen: a result that lacks an output of signature is a parse
 // error, not a success with a nil field. Without an adapter it reports nothing.
-func (r *ReAct) missingOutputsError(signature core.Signature, outputs map[string]any) error {
+func (r *ReAct) missingOutputsError(outputs map[string]any) error {
 	if r.adapter == nil {
 		return nil
 	}
-	missing := signature.MissingOutputs(outputs)
+	missing := r.GetSignature().MissingOutputs(outputs)
 	if len(missing) == 0 {
 		return nil
 	}
@@ -292,23 +290,6 @@ func (r *ReAct) missingOutputsError(signature core.Signature, outputs map[string
 		MissingFields: missing,
 		Message:       "the loop ended without every output field",
 	}
-}
-
-// finishSignature is the step predictor's current signature without the
-// fields of a single step, which a Finish reply may leave empty. It follows
-// SetSignature.
-func (r *ReAct) finishSignature() core.Signature {
-	signature := r.Predict.GetSignature()
-	var outputs []core.OutputField
-	for _, field := range signature.Outputs {
-		switch field.Name {
-		case "thought", "action", "observation":
-		default:
-			outputs = append(outputs, field)
-		}
-	}
-	signature.Outputs = outputs
-	return signature
 }
 
 // extractFromTrajectory uses the Extract module to produce an answer from the accumulated trajectory.
@@ -352,7 +333,11 @@ func (r *ReAct) executeToolByName(ctx context.Context, toolName string, argument
 	span.WithAnnotation("arguments", arguments)
 	logger.Debug(ctx, "Attempting to execute tool '%s'", toolName)
 
-	// Find the tool in the registry
+	if r.Registry == nil {
+		err := fmt.Errorf("tool '%s' unavailable: no registry configured", toolName)
+		span.WithError(err)
+		return core.ToolResult{}, err
+	}
 	matchingTool, err := r.Registry.Get(toolName)
 	if err != nil {
 		// Handle error, e.g., tool not found
@@ -399,33 +384,12 @@ func (r *ReAct) executeToolByName(ctx context.Context, toolName string, argument
 
 // Clone creates a copy of the ReAct module.
 // Note: Predict and Extract modules are cloned, but the LLM instance and ToolRegistry are shared.
-// Cloning the registry itself might be complex and depends on the registry implementation.
-// Sharing the registry is usually acceptable.
 func (r *ReAct) Clone() core.Module {
-	// Clone Predict module. The type assertion panic is defensive - Clone() always returns
-	// the same concrete type, so this should never fail in practice.
-	clonedPredict, ok := r.Predict.Clone().(*Predict)
-	if !ok {
-		panic("Failed to clone Predict module: unexpected type returned from Clone()")
-	}
-
-	// Clone Extract module. Same defensive check as above.
-	clonedExtract, ok := r.Extract.Clone().(*ChainOfThought)
-	if !ok {
-		panic("Failed to clone Extract module: unexpected type returned from Clone()")
-	}
-
-	return &ReAct{
-		BaseModule: *r.BaseModule.Clone().(*core.BaseModule),
-		Predict:    clonedPredict,
-		Extract:    clonedExtract,
-		Registry:   r.Registry,
-		MaxIters:   r.MaxIters,
-		XMLConfig:  r.XMLConfig, // Share the XML config (it's read-only)
-
-		adapter:           r.adapter,
-		originalSignature: r.originalSignature,
-	}
+	clone := *r
+	clone.BaseModule = *r.BaseModule.Clone().(*core.BaseModule)
+	clone.Predict = r.Predict.Clone().(*Predict)
+	clone.Extract = r.Extract.Clone().(*ChainOfThought)
+	return &clone
 }
 
 // WithAdapter makes ReAct run the model's native tool-calling loop and finish
@@ -470,26 +434,10 @@ func (r *ReAct) processNativeSubmitLoop(
 	startTime time.Time,
 	opts ...core.Option,
 ) (map[string]any, *ReActTrace, error) {
-	sig := r.originalSignature
-	if len(sig.Outputs) == 0 {
-		sig = r.GetSignature()
-	}
-	// Carry forward any optimized instruction from Predict.
-	if predInstr := r.Predict.GetSignature().Instruction; predInstr != "" && sig.Instruction == "" {
-		sig.Instruction = predInstr
-	}
+	sig := r.GetSignature()
+	record := predtrace.Record(ctx, r.Predict, r, inputs)
 
-	callOptions := &core.ModuleOptions{}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(callOptions)
-		}
-	}
-	finalOptions := r.Predict.defaultOptions.MergeWith(callOptions)
-	var genOpts []core.GenerateOption
-	if finalOptions != nil {
-		genOpts = finalOptions.GenerateOptions
-	}
+	genOpts := r.Predict.callOptions(opts).GenerateOptions
 
 	var registeredTools []core.Tool
 	if r.Registry != nil {
@@ -517,13 +465,7 @@ func (r *ReAct) processNativeSubmitLoop(
 	})
 	trace.ProcessingTime = time.Since(startTime)
 	if loopRes != nil {
-		if loopRes.Usage != nil {
-			recordTokenUsage(ctx, &core.TokenUsage{
-				PromptTokens:     loopRes.Usage.PromptTokens,
-				CompletionTokens: loopRes.Usage.CompletionTokens,
-				TotalTokens:      loopRes.Usage.TotalTokens,
-			})
-		}
+		recordTokenUsage(ctx, loopRes.Usage)
 		for i, step := range loopRes.Steps {
 			trace.Steps = append(trace.Steps, ReActTraceStep{
 				Index:       i + 1,
@@ -547,6 +489,9 @@ func (r *ReAct) processNativeSubmitLoop(
 		return nil, trace, err
 	}
 	trace.Output = maps.Clone(loopRes.Outputs)
+	if record != nil {
+		record(loopRes.Outputs, nil)
+	}
 	return loopRes.Outputs, trace, nil
 }
 
@@ -560,10 +505,13 @@ func (r *ReAct) GetSignature() core.Signature {
 	return r.Predict.GetSignature()
 }
 
-// SetSignature updates the ReAct signature used by the Predict module.
+// SetSignature updates both predictors' fields, preserving the extractor's
+// independently optimized instruction.
 func (r *ReAct) SetSignature(signature core.Signature) {
 	r.BaseModule.SetSignature(signature)
 	r.Predict.SetSignature(signature)
+	extract := createExtractSignature(signature)
+	r.Extract.SetSignature(extract.WithInstruction(r.Extract.GetSignature().Instruction))
 }
 
 func stringifyPredictionField(prediction map[string]any, key string) string {
@@ -589,10 +537,7 @@ func stringifyActionField(actionField any) string {
 	return fmt.Sprint(actionField)
 }
 
-// appendReActFields adds the standard ReAct fields (thought, action, observation)
-// to the beginning of a signature's output fields, and adds conversation_context as an input field.
-func (r *ReAct) appendReActFields(signature core.Signature) core.Signature {
-	const reactFormattingInstructions = `
+const reactInstructionPrefix = `
   CRITICAL REASONING RULES:
   1. Provide your reasoning in the 'thought' field
   2. Specify exactly ONE action in the 'action' field (formatted as described in the action field description)
@@ -603,17 +548,18 @@ func (r *ReAct) appendReActFields(signature core.Signature) core.Signature {
   IMPORTANT: Output ONE action at a time and STOP. Wait for the real observation before continuing.
   Do NOT simulate, predict, or hallucinate observations - they will be provided to you after each action.
   Do NOT output multiple thought/action cycles in a single response.
-  `
-	newSignature := signature
+  ` + "\n"
 
-	newSignature.Instruction = reactFormattingInstructions + "\n" + signature.Instruction
+func (r *ReAct) appendReActFields(signature core.Signature) core.Signature {
+	newSignature := signature
+	newSignature.Instruction = reactInstructionPrefix + signature.Instruction
 
 	// Add conversation_context as an INPUT field so the LLM can see the history
 	historyField := core.InputField{
 		Field: core.NewField("conversation_context",
 			core.WithDescription("Complete history of previous thoughts, actions, and observations in this conversation. Use this to avoid repeating actions and to build on what you've already learned.")),
 	}
-	newSignature.Inputs = append(newSignature.Inputs, historyField)
+	newSignature.Inputs = append(slices.Clip(newSignature.Inputs), historyField)
 
 	// Build dynamic action description with available tools
 	actionDescription := r.buildActionDescription()
@@ -622,23 +568,13 @@ func (r *ReAct) appendReActFields(signature core.Signature) core.Signature {
 	reactFields := []core.OutputField{
 		{Field: core.NewField("thought")},
 		{Field: core.NewField("action", core.WithDescription(actionDescription))},
-		{Field: core.NewField("observation", core.WithDescription("The result of the previous action (tool output or error message). Leave empty on first step."))},
+		{Field: core.NewField("observation", core.WithOptional(), core.WithDescription("The result of the previous action (tool output or error message). Leave empty on first step."))},
 	}
 
 	// Prepend ReAct fields to existing output fields
 	newSignature.Outputs = append(reactFields, newSignature.Outputs...)
-
-	// Ensure the original signature has an 'answer' field for the final result
-	foundAnswer := false
-	for _, field := range newSignature.Outputs {
-		if field.Name == "answer" {
-			foundAnswer = true
-			break
-		}
-	}
-	if !foundAnswer {
-		// Add a default 'answer' field if not present in the original signature
-		newSignature.Outputs = append(newSignature.Outputs, core.OutputField{Field: core.NewField("answer", core.WithDescription("The  final answer to the query."))})
+	if !slices.ContainsFunc(signature.Outputs, func(f core.OutputField) bool { return f.Name == "answer" }) {
+		newSignature.Outputs = append(newSignature.Outputs, core.OutputField{Field: core.NewField("answer", core.WithOptional(), core.WithDescription("The final answer to the query."))})
 	}
 
 	return newSignature
@@ -931,10 +867,7 @@ func (r *ReAct) parseActionWithInterceptors(ctx context.Context, actionStr strin
 // NewTypedReAct creates a new type-safe ReAct module from a typed signature.
 // Typed modules use text-based parsing by default since they typically rely on prefixes.
 func NewTypedReAct[TInput, TOutput any](registry *tools.InMemoryToolRegistry, maxIters int) *ReAct {
-	typedSig := core.NewTypedSignatureCached[TInput, TOutput]()
-	legacySig := typedSig.ToLegacySignature()
-
-	react := NewReAct(legacySig, registry, maxIters)
+	react := NewReAct(core.SignatureOf[TInput, TOutput](), registry, maxIters)
 	// Use clearer variable names for type display
 	var i TInput
 	var o TOutput

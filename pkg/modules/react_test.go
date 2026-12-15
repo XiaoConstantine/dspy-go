@@ -9,6 +9,7 @@ import (
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
 	"github.com/XiaoConstantine/dspy-go/pkg/interceptors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/XiaoConstantine/dspy-go/pkg/tools"
 
 	models "github.com/XiaoConstantine/mcp-go/pkg/model"
@@ -374,6 +375,21 @@ func TestReAct_InvalidAction(t *testing.T) {
 	require.NotNil(t, outputs)
 	assert.Contains(t, outputs["answer"], "Failed due to invalid action format")
 	mockLLM.AssertExpectations(t)
+}
+
+func TestReAct_NoRegistry(t *testing.T) {
+	r := NewReAct(qaSignature("answer"), nil, 2)
+	r.SetLLM(newReplyLLM(t,
+		"thought: Check calendar\naction: <action><tool_name>calendar_check</tool_name></action>",
+		"thought: Unavailable\naction: <action><tool_name>Finish</tool_name></action>\nanswer: Cannot check calendar.",
+	))
+	out, trace, err := r.ProcessWithTrace(t.Context(), map[string]any{"question": "Plans today?"})
+	require.NoError(t, err)
+	require.Len(t, trace.Steps, 2)
+	assert.Contains(t, trace.Steps[0].Error, "calendar_check")
+	assert.Contains(t, trace.Steps[0].Observation, trace.Steps[0].Error)
+	assert.Equal(t, "finish", trace.TerminationCause)
+	assert.Equal(t, "Cannot check calendar.", out["answer"])
 }
 
 func TestReAct_NoMatchingTool(t *testing.T) {
@@ -1260,14 +1276,22 @@ answer: The answer based on search
 	)
 	react := NewReAct(signature, registry, 5)
 	react.SetLLM(mockLLM)
+	react.Predict.SetSignature(signature.WithInstruction("Use the search results."))
 
-	ctx := context.Background()
-	ctx = core.WithExecutionState(ctx)
+	ctx, calls := predtrace.Collect(core.WithExecutionState(t.Context()), map[core.Module]string{react.Predict: "agent"})
 	_, err = react.Process(ctx, map[string]any{"question": "Find the data"})
 	require.NoError(t, err)
 
 	// The second prompt should contain conversation history from iteration 1
 	require.Len(t, capturedPrompts, 2, "Should have captured 2 prompts")
+	observed := calls()
+	require.Len(t, observed, 2)
+	for i, prompt := range capturedPrompts {
+		assert.Equal(t, "agent", observed[i].Name)
+		assert.Contains(t, prompt, "CRITICAL REASONING RULES")
+		assert.Contains(t, prompt, "Use the search results.")
+	}
+	assert.Equal(t, "Use the search results.", react.Predict.GetSignature().Instruction)
 
 	// First prompt should NOT have conversation history (first iteration)
 	assert.NotContains(t, capturedPrompts[0], "Iteration 1:", "First prompt should not have iteration history yet")

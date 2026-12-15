@@ -10,9 +10,50 @@ import (
 	"time"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestParallelCommitsOnlySuccessfulJobsInInputOrder(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		secondRecorded := make(chan struct{})
+		p := NewPredict(qaSignature("answer"))
+		p.SetInterceptors([]core.ModuleInterceptor{func(ctx context.Context, in map[string]any, _ *core.ModuleInfo, _ core.ModuleHandler, _ ...core.Option) (map[string]any, error) {
+			if in["input"] == "first" {
+				select {
+				case <-secondRecorded:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return map[string]any{"answer": in["input"]}, nil
+		}})
+		gate := NewPredict(qaSignature("answer"))
+		gate.SetInterceptors([]core.ModuleInterceptor{func(_ context.Context, in map[string]any, _ *core.ModuleInfo, _ core.ModuleHandler, _ ...core.Option) (map[string]any, error) {
+			switch in["answer"] {
+			case "second":
+				close(secondRecorded)
+			case "failed":
+				return nil, stderrors.New("discard this job")
+			}
+			return in, nil
+		}})
+		batch := NewParallel(core.NewModuleChain(p, gate), WithMaxWorkers(2), WithStopOnFirstError(stop))
+		ctx, calls := predtrace.Collect(t.Context(), map[core.Module]string{p: "predict"})
+		_, err := batch.Process(ctx, map[string]any{"batch_inputs": []map[string]any{{"input": "first"}, {"input": "second"}, {"input": "failed"}}})
+		if stop {
+			require.Error(t, err)
+			require.Empty(t, calls())
+		} else {
+			require.NoError(t, err)
+			got := calls()
+			require.Len(t, got, 2)
+			assert.Equal(t, "first", got[0].Outputs["answer"])
+			assert.Equal(t, "second", got[1].Outputs["answer"])
+		}
+	}
+}
 
 // MockModule is a test module that can be configured to succeed/fail.
 type MockModule struct {

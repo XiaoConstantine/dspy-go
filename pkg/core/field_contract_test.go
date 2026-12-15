@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestToLegacySignaturePreservesGoTypeAndRequired(t *testing.T) {
+func TestSignatureOfPreservesGoTypeAndRequired(t *testing.T) {
 	type Out struct {
 		Reasoning string  `dspy:"reasoning"`
 		Answer    string  `dspy:"answer"`
@@ -20,8 +20,7 @@ func TestToLegacySignaturePreservesGoTypeAndRequired(t *testing.T) {
 		Count     int     `dspy:"count"`
 		Label     string  `dspy:"label" enum:"yes,no"`
 	}
-	ts := NewTypedSignature[struct{ Question string }, Out]()
-	sig := ts.ToLegacySignature()
+	sig := SignatureOf[struct{ Question string }, Out]()
 	require.Len(t, sig.Outputs, 5)
 
 	assert.Equal(t, "reasoning", sig.Outputs[0].Name)
@@ -39,25 +38,38 @@ func TestToLegacySignaturePreservesGoTypeAndRequired(t *testing.T) {
 	assert.Equal(t, []string{"yes", "no"}, sig.Outputs[4].EnumValues())
 }
 
-func TestTypedRequiredTagAndAdapterOptionalAreIndependent(t *testing.T) {
+func TestSignatureOfFieldDefaultsAndOverrides(t *testing.T) {
+	type In struct {
+		Question string
+		_        int
+		Photo    *[]byte `dspy:"image,required" description:"Photo to inspect"`
+	}
 	type Out struct {
-		Plain    string  `dspy:"plain"`
+		Plain    string
 		Pointer  *string `dspy:"pointer"`
 		Tagged   string  `dspy:"tagged,optional"`
-		Required string  `dspy:"required,required"`
+		Required string  `dspy:"required,required" prefix:"Answer:"`
 	}
-	ts := NewTypedSignature[struct{ Question string }, Out]()
-
-	// Typed validation still rejects only a zero value in a field tagged required.
-	require.NoError(t, ts.ValidateOutput(Out{Required: "set"}))
-	require.ErrorContains(t, ts.ValidateOutput(Out{Plain: "set"}), "required output field 'required' cannot be empty")
-
-	// Adapters read Optional: only pointer fields and fields tagged optional may be omitted.
+	sig := SignatureOf[*In, *Out]()
+	require.Equal(t, SignatureOf[In, Out](), sig)
+	require.Len(t, sig.Inputs, 2)
+	assert.Equal(t, "question", sig.Inputs[0].Name)
+	assert.Equal(t, "Question", sig.Inputs[0].Description)
+	assert.Empty(t, sig.Inputs[0].Prefix)
+	assert.Equal(t, "image", sig.Inputs[1].Name)
+	assert.Equal(t, "Photo to inspect", sig.Inputs[1].Description)
+	assert.Equal(t, FieldTypeImage, sig.Inputs[1].Type)
+	assert.True(t, sig.Inputs[1].IsRequired())
+	require.Len(t, sig.Outputs, 4)
+	assert.Equal(t, "plain:", sig.Outputs[0].Prefix)
+	assert.Equal(t, "Answer:", sig.Outputs[3].Prefix)
 	optional := map[string]bool{}
-	for _, field := range ts.ToLegacySignature().Outputs {
+	for _, field := range sig.Outputs {
 		optional[field.Name] = field.Optional
 	}
 	assert.Equal(t, map[string]bool{"plain": false, "pointer": true, "tagged": true, "required": false}, optional)
+	sig.Outputs[0].Name = "changed"
+	assert.Equal(t, "plain", SignatureOf[*In, *Out]().Outputs[0].Name)
 }
 
 func TestFieldsAndStreamChunksCompareByValue(t *testing.T) {
@@ -68,7 +80,6 @@ func TestFieldsAndStreamChunksCompareByValue(t *testing.T) {
 	assert.False(t, newField("yes", "no") == newField("yes"))
 	assert.True(t, InputField{Field: newField("yes")} == InputField{Field: newField("yes")})
 	assert.True(t, OutputField{Field: newField("yes")} == OutputField{Field: newField("yes")})
-	assert.True(t, FieldMetadata{Name: "a"} == FieldMetadata{Name: "a"})
 	assert.True(t, StreamChunk{Content: "a", Field: "answer"} == StreamChunk{Content: "a", Field: "answer"})
 }
 

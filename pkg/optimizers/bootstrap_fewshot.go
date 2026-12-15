@@ -5,12 +5,11 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sync"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/XiaoConstantine/dspy-go/pkg/logging"
-	"github.com/XiaoConstantine/dspy-go/pkg/modules"
 	"github.com/sourcegraph/conc/pool"
 )
 
@@ -74,8 +73,9 @@ func (b *BootstrapFewShot) Compile(ctx context.Context, program core.Program, da
 // example the teacher fails on is skipped, and compiling fails only when
 // every teacher call fails. Each predictor of the program, including one
 // nested in a module such as ChainOfThought, gets demonstrations of its own
-// inputs and outputs in the kept runs; they replace its existing ones. It
-// calls scorer from up to core.GetConcurrencyLevel goroutines at once and
+// inputs and outputs in the kept runs; they replace its existing ones.
+// Passing runs keep training order even when an adapter retries with JSON.
+// CompileWithScorer calls scorer from up to core.GetConcurrencyLevel goroutines at once and
 // ignores the constructor metric.
 func (b *BootstrapFewShot) CompileWithScorer(ctx context.Context, program core.Program, examples []core.Example, scorer core.Scorer) (core.Program, error) {
 	if scorer == nil {
@@ -116,10 +116,9 @@ func (b *BootstrapFewShot) metricKeeps(trainset []map[string]any) func(context.C
 // bootstrapRun is one teacher run the metric kept: the example, the program's
 // prediction, and the last call of each teacher predictor by name.
 type bootstrapRun struct {
-	example      map[string]any
-	prediction   map[string]any
-	calls        map[string]core.Example
-	fallbackUsed bool
+	example    map[string]any
+	prediction map[string]any
+	calls      map[string]core.Example
 }
 
 // compileInternal bootstraps demonstrations for student from teacher runs.
@@ -129,36 +128,38 @@ type bootstrapRun struct {
 // student predictor gets one demonstration per kept run, built from what the
 // teacher predictor of the same name received and returned in that run.
 func (b *BootstrapFewShot) compileInternal(ctx context.Context, student, teacher core.Program, trainset, inputs []map[string]any, keep func(ctx context.Context, index int, prediction map[string]any) bool) (core.Program, error) {
-	for _, program := range []core.Program{student, teacher} {
-		if err := requireRebindableProgram(program); err != nil {
-			return student, err
-		}
+	compiledStudent, err := cloneForOptimization(student, predictorLeaves)
+	if err != nil {
+		return student, err
 	}
-	compiledStudent := student.Clone()
+	teacherLLM := core.GetTeacherLLM()
+	scope := predictorLeaves
+	if teacherLLM != nil {
+		scope = entireModuleTree
+	}
+	teacher, err = cloneForOptimization(teacher, scope)
+	if err != nil {
+		return student, err
+	}
 	// Start from a student without demonstrations, so compiling an already
 	// compiled program bootstraps again instead of counting its old demos.
-	names, predictors := namedPredictors(compiledStudent)
+	predictors := namedPredictors(compiledStudent)
+	names := slices.Sorted(maps.Keys(predictors))
 	for _, predictor := range predictors {
 		predictor.SetDemos(nil)
 	}
 	// A student predictor learns from the teacher predictor of the same name.
 	// Two single-predictor programs pair up whatever their module names.
-	teacherNames, _ := namedPredictors(teacher)
+	teacherNames := slices.Sorted(maps.Keys(namedPredictors(teacher)))
 	teacherName := func(name string) string { return name }
 	if len(names) == 1 && len(teacherNames) == 1 {
 		teacherName = func(string) string { return teacherNames[0] }
-	} else if len(names) > 0 && !slices.Equal(names, teacherNames) {
+	} else if !slices.Equal(names, teacherNames) {
 		return student, errors.New(errors.InvalidInput, fmt.Sprintf("BootstrapFewShot: student predictors %v and teacher predictors %v must have the same names", names, teacherNames))
 	}
-	// Modules keep their own LLMs unless a teacher LLM is configured.
-	teacherLLM := core.GetTeacherLLM()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if core.GetExecutionState(ctx) == nil {
-		ctx = core.WithExecutionState(ctx)
-	}
-
 	ctx = core.WithExecutionState(ctx)
 	ctx, span := core.StartSpan(ctx, "Compilation")
 
@@ -168,13 +169,12 @@ func (b *BootstrapFewShot) compileInternal(ctx context.Context, student, teacher
 	// time, until enough runs are kept. Stopping at the first
 	// MaxBootstrapped examples would return too few demonstrations whenever
 	// some of them fail the metric.
-	var cleanRuns []bootstrapRun
-	var fallbackRuns []bootstrapRun
+	var runs []bootstrapRun
 	var teacherErr error
 	teacherSucceeded := false
 	outputErrors := newOutputErrorBudget(b.EvalPolicy)
 	batchSize := max(core.GetConcurrencyLevel(), 1)
-	for start := 0; start < len(trainset) && len(cleanRuns) < b.MaxBootstrapped; start += batchSize {
+	for start := 0; start < len(trainset) && len(runs) < b.MaxBootstrapped; start += batchSize {
 		batch := trainset[start:min(start+batchSize, len(trainset))]
 		kept := make([]*bootstrapRun, len(batch))
 		errs := make([]error, len(batch))
@@ -188,7 +188,7 @@ func (b *BootstrapFewShot) compileInternal(ctx context.Context, student, teacher
 				defer core.EndSpan(exampleCtx)
 
 				exampleSpan.WithAnnotation("Example", ex)
-				prediction, calls, usedFallback, err := b.predictWithTeacher(exampleCtx, teacher, teacherLLM, ex)
+				prediction, calls, err := predictWithTeacher(exampleCtx, teacher, teacherLLM, ex)
 				if err != nil {
 					exampleSpan.WithError(err)
 					errs[i] = err
@@ -196,8 +196,8 @@ func (b *BootstrapFewShot) compileInternal(ctx context.Context, student, teacher
 				}
 				exampleSpan.WithAnnotation("prediction", prediction)
 
-				if keep(exampleCtx, start+i, prediction) {
-					kept[i] = &bootstrapRun{example: ex, prediction: prediction, calls: calls, fallbackUsed: usedFallback}
+				if keep(exampleCtx, start+i, prediction) && len(calls) > 0 {
+					kept[i] = &bootstrapRun{example: ex, prediction: prediction, calls: calls}
 				}
 			})
 		}
@@ -226,39 +226,15 @@ func (b *BootstrapFewShot) compileInternal(ctx context.Context, student, teacher
 			return compiledStudent, fmt.Errorf("error during compilation: %w", err)
 		}
 		for _, run := range kept {
-			if run == nil {
-				continue
-			}
-			if !run.fallbackUsed {
-				cleanRuns = append(cleanRuns, *run)
-			} else {
-				fallbackRuns = append(fallbackRuns, *run)
+			if run != nil && len(runs) < b.MaxBootstrapped {
+				runs = append(runs, *run)
 			}
 		}
-	}
-	// Prefer clean (non-fallback) traces first, filling remaining slots with fallback traces if needed.
-	runs := make([]bootstrapRun, 0, max(b.MaxBootstrapped, 0))
-	for _, r := range cleanRuns {
-		if len(runs) >= b.MaxBootstrapped {
-			break
-		}
-		runs = append(runs, r)
-	}
-	for _, r := range fallbackRuns {
-		if len(runs) >= b.MaxBootstrapped {
-			break
-		}
-		runs = append(runs, r)
 	}
 	// A teacher that never works is a broken setup, not a hard example.
 	if teacherErr != nil && !teacherSucceeded {
 		span.WithError(teacherErr)
 		return compiledStudent, fmt.Errorf("error during compilation: every teacher call failed: %w", teacherErr)
-	}
-	if len(runs) > 0 && len(names) == 0 {
-		err := errors.New(errors.ResourceNotFound, "no suitable module found for adding demonstrations")
-		span.WithError(err)
-		return compiledStudent, fmt.Errorf("error adding demonstrations: %w", err)
 	}
 
 	for _, run := range runs {
@@ -267,28 +243,9 @@ func (b *BootstrapFewShot) compileInternal(ctx context.Context, student, teacher
 		demoSpan.WithAnnotation("demo_outputs", run.prediction)
 		for _, name := range names {
 			predictor := predictors[name]
-			call, ok := run.calls[teacherName(name)]
-			if !ok && len(names) == 1 {
-				// The only predictor could not be traced, as when a module
-				// answers without calling it; the program's run stands in.
-				call, ok = core.Example{Inputs: run.example, Outputs: run.prediction}, true
-			}
+			demo, ok := run.calls[teacherName(name)]
 			if !ok {
-				// The run did not call this predictor.
 				continue
-			}
-			// A demonstration holds only the predictor's own fields.
-			signature := predictor.GetSignature()
-			demo := core.Example{Inputs: map[string]any{}, Outputs: map[string]any{}}
-			for _, field := range signature.Inputs {
-				if value, ok := call.Inputs[field.Name]; ok {
-					demo.Inputs[field.Name] = value
-				}
-			}
-			for _, field := range signature.Outputs {
-				if value, ok := call.Outputs[field.Name]; ok {
-					demo.Outputs[field.Name] = value
-				}
 			}
 			predictor.SetDemos(append(predictor.GetDemos(), demo))
 			demoSpan.WithAnnotation("added_to_module", name)
@@ -302,92 +259,43 @@ func (b *BootstrapFewShot) compileInternal(ctx context.Context, student, teacher
 
 // predictWithTeacher runs a clone of teacher on example. It returns the
 // program's prediction and the last successful call of each predictor by name.
-func (b *BootstrapFewShot) predictWithTeacher(ctx context.Context, teacher core.Program, teacherLLM core.LLM, example map[string]any) (map[string]any, map[string]core.Example, bool, error) {
+func predictWithTeacher(ctx context.Context, teacher core.Program, teacherLLM core.LLM, example map[string]any) (map[string]any, map[string]core.Example, error) {
 	// Clone the teacher program; a configured teacher LLM replaces its modules' LLMs.
 	teacherClone := teacher.Clone()
+	nameOf := predictorNames(instructionTargets(teacherClone))
 	if teacherLLM != nil {
 		for _, module := range teacherClone.Modules {
-			if predictor, ok := module.(interface{ SetLLM(core.LLM) }); ok {
-				predictor.SetLLM(teacherLLM)
-			}
+			module.SetLLM(teacherLLM)
+		}
+		// Custom composites need not forward SetLLM to their children.
+		for predictor := range nameOf {
+			predictor.SetLLM(teacherLLM)
 		}
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	ctx = core.WithExecutionState(ctx)
 	ctx, span := core.StartSpan(ctx, "TeacherPrediction")
 	defer core.EndSpan(ctx)
 
-	_, predictors := namedPredictors(teacherClone)
-	nameOf := make(map[*modules.Predict]string, len(predictors))
-	for name, predictor := range predictors {
-		nameOf[predictor] = name
-	}
-	var mu sync.Mutex
-	calls := make(map[string]core.Example)
-	fallbackUsed := false
-	ctx = modules.WithPredictionObserver(ctx, func(predictor *modules.Predict, inputs, outputs map[string]any) {
-		name, ok := nameOf[predictor]
-		if !ok {
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		calls[name] = core.Example{Inputs: maps.Clone(inputs), Outputs: maps.Clone(outputs)}
-	})
-	ctx = modules.WithPredictionTraceObserver(ctx, func(_ *modules.Predict, _, _ map[string]any, meta modules.PredictionTraceMeta) {
-		if meta.FallbackUsed {
-			mu.Lock()
-			fallbackUsed = true
-			mu.Unlock()
-		}
-	})
-
+	ctx, collected := predtrace.Collect(ctx, nameOf)
 	span.WithAnnotation("Example", example)
 	outputs, err := teacherClone.Execute(ctx, example)
 	if err != nil {
 		span.WithError(err)
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 
 	span.WithAnnotation("outputs", outputs)
-	mu.Lock()
-	defer mu.Unlock()
-	return outputs, maps.Clone(calls), fallbackUsed, nil
-}
-
-// demoPredictors returns the Predict modules that hold module's demonstrations,
-// looking inside composites such as ChainOfThought.
-func demoPredictors(module core.Module) []*modules.Predict {
-	if predictor, ok := module.(*modules.Predict); ok {
-		return []*modules.Predict{predictor}
-	}
-	composite, ok := module.(interface{ GetSubModules() []core.Module })
-	if !ok {
-		return nil
-	}
-	var predictors []*modules.Predict
-	for _, sub := range composite.GetSubModules() {
-		predictors = append(predictors, demoPredictors(sub)...)
-	}
-	return predictors
-}
-
-// namedPredictors returns program's predictors by name, and the names sorted.
-// A module's first predictor is named after the module and any further ones
-// "name[i]".
-func namedPredictors(program core.Program) ([]string, map[string]*modules.Predict) {
-	predictors := make(map[string]*modules.Predict)
-	for moduleName, module := range program.Modules {
-		for i, predictor := range demoPredictors(module) {
-			name := moduleName
-			if i > 0 {
-				name = fmt.Sprintf("%s[%d]", moduleName, i)
-			}
-			predictors[name] = predictor
+	calls := collected()
+	if len(calls) == 0 && len(nameOf) == 1 {
+		// A single-target teacher may answer directly without invoking Predict.
+		for p, name := range nameOf {
+			calls = append(calls, predtrace.Call{Name: name, Signature: p.GetSignature(), Inputs: example, Outputs: outputs})
 		}
 	}
-	return slices.Sorted(maps.Keys(predictors)), predictors
+	demos := make(map[string]core.Example)
+	for _, call := range calls {
+		if demo, ok := demonstration(call); ok {
+			demos[call.Name] = demo
+		}
+	}
+	return outputs, demos, nil
 }

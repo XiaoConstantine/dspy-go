@@ -3,6 +3,7 @@ package modules
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/interceptors"
@@ -10,10 +11,6 @@ import (
 
 type ChainOfThought struct {
 	Predict *Predict
-
-	// structuredOutput is set by WithStructuredOutput. Process then runs the
-	// module's interceptors itself, because Predict no longer does.
-	structuredOutput bool
 }
 
 var (
@@ -68,12 +65,9 @@ func (c *ChainOfThought) SetLLM(llm core.LLM) {
 	c.Predict.SetLLM(llm)
 }
 
-// Clone creates a deep copy of the ChainOfThought module.
+// Clone gives the copy its own reasoning predictor.
 func (c *ChainOfThought) Clone() core.Module {
-	return &ChainOfThought{
-		Predict:          c.Predict.Clone().(*Predict),
-		structuredOutput: c.structuredOutput,
-	}
+	return &ChainOfThought{Predict: c.Predict.Clone().(*Predict)}
 }
 
 // Compose creates a new module that chains this module with the next module.
@@ -112,6 +106,14 @@ func (c *ChainOfThought) WithDefaultOptions(opts ...core.Option) *ChainOfThought
 	return c
 }
 
+// SetXMLConfig selects XML output without changing user interceptors.
+func (c *ChainOfThought) SetXMLConfig(config interceptors.XMLConfig) {
+	if c.Predict.GetAdapter() != nil {
+		c.Predict.SetSignature(renameOutput(c.GetSignature(), reasoningField, rationaleField, false))
+	}
+	c.Predict.SetXMLConfig(config)
+}
+
 // WithStructuredOutput enables native JSON structured output for ChainOfThought.
 // This uses the LLM's GenerateWithJSON capability to produce structured responses
 // that include both reasoning and output fields, eliminating parsing errors.
@@ -127,13 +129,9 @@ func (c *ChainOfThought) WithStructuredOutput() *ChainOfThought {
 
 // WithStructuredOutputConfig enables structured output with custom CoT configuration.
 func (c *ChainOfThought) WithStructuredOutputConfig(config interceptors.ChainOfThoughtStructuredConfig) *ChainOfThought {
-	interceptor := interceptors.ChainOfThoughtStructuredInterceptor(config)
-	// The interceptor replaces Predict's XML interceptor, so a model without
-	// JSON support must fall back to text parsing, not to unparsed XML mode.
-	c.Predict.enableXMLMode = false
-	c.Predict.xmlConfig = nil
-	c.structuredOutput = true
-	c.SetInterceptors([]core.ModuleInterceptor{interceptor})
+	// A model without JSON support falls back to text parsing.
+	c.WithAdapter(nil)
+	c.Predict.structuredCoTConfig = &config
 	return c
 }
 
@@ -146,7 +144,6 @@ func (c *ChainOfThought) WithStructuredOutputConfig(config interceptors.ChainOfT
 // outputs it has always returned.
 func (c *ChainOfThought) WithAdapter(adapter core.Adapter) *ChainOfThought {
 	c.Predict.WithAdapter(adapter)
-	c.structuredOutput = false
 	signature := c.Predict.GetSignature()
 	if adapter != nil {
 		signature = renameOutput(signature, rationaleField, reasoningField, true)
@@ -158,11 +155,7 @@ func (c *ChainOfThought) WithAdapter(adapter core.Adapter) *ChainOfThought {
 }
 
 func (c *ChainOfThought) Process(ctx context.Context, inputs map[string]any, opts ...core.Option) (map[string]any, error) {
-	if c.structuredOutput {
-		return c.ProcessWithInterceptors(ctx, inputs, nil, opts...)
-	}
-	outputs, err := c.processCore(ctx, inputs, opts...)
-	return c.withReasoningAlias(outputs), err
+	return c.ProcessWithInterceptors(ctx, inputs, nil, opts...)
 }
 
 // processCore runs the prediction without the module's interceptors.
@@ -178,7 +171,7 @@ func (c *ChainOfThought) processCore(ctx context.Context, inputs map[string]any,
 	defer core.EndSpan(ctx)
 
 	span.WithAnnotation("inputs", inputs)
-	outputs, err := c.Predict.Process(ctx, inputs, opts...)
+	outputs, err := c.Predict.processCore(ctx, inputs, opts...)
 	if err != nil {
 		span.WithError(err)
 		return nil, err
@@ -192,30 +185,8 @@ func (c *ChainOfThought) processCore(ctx context.Context, inputs map[string]any,
 func (c *ChainOfThought) ProcessWithInterceptors(ctx context.Context, inputs map[string]any, interceptors []core.ModuleInterceptor, opts ...core.Option) (map[string]any, error) {
 	// The alias is added after the prediction is recorded, so recorded
 	// demonstrations keep only the field the signature declares.
-	outputs, err := c.processWithInterceptors(ctx, inputs, interceptors, opts...)
+	outputs, err := c.Predict.runPrediction(ctx, inputs, c, c.processCore, interceptors, opts...)
 	return c.withReasoningAlias(outputs), err
-}
-
-func (c *ChainOfThought) processWithInterceptors(ctx context.Context, inputs map[string]any, interceptors []core.ModuleInterceptor, opts ...core.Option) (outputs map[string]any, err error) {
-	// Structured-output interceptors can return without calling Predict.Process.
-	if record := predictionRecorder(ctx, c.Predict, inputs); record != nil {
-		ctx = withoutPredictionTrace(ctx, c.Predict)
-		defer func() { record(outputs, err) }()
-	}
-	// Use provided interceptors, or fall back to Predict's interceptors if none provided
-	if interceptors == nil {
-		interceptors = c.Predict.GetInterceptors()
-	}
-
-	// Create correct ModuleInfo for ChainOfThought (not Predict)
-	info := core.NewModuleInfo(c.GetDisplayName(), c.GetModuleType(), c.GetSignature()).
-		WithLLM(c.Predict.LLM).
-		WithDefaultOptions(c.Predict.defaultOptions).
-		WithDemos(c.Predict.Demos)
-
-	// Chain interceptors and execute
-	chainedInterceptor := core.ChainModuleInterceptors(interceptors...)
-	return chainedInterceptor(ctx, inputs, info, c.processCore, opts...)
 }
 
 // SetInterceptors sets the default interceptors for this module instance.
@@ -236,10 +207,7 @@ func (c *ChainOfThought) ClearInterceptors() {
 // NewTypedChainOfThought creates a new type-safe ChainOfThought module from a typed signature.
 // Typed modules use text-based parsing by default since they typically rely on prefixes.
 func NewTypedChainOfThought[TInput, TOutput any]() *ChainOfThought {
-	typedSig := core.NewTypedSignatureCached[TInput, TOutput]()
-	legacySig := typedSig.ToLegacySignature()
-
-	cot := NewChainOfThought(legacySig)
+	cot := NewChainOfThought(core.SignatureOf[TInput, TOutput]())
 	// Use clearer variable names for type display
 	var i TInput
 	var o TOutput
@@ -274,6 +242,7 @@ func (c *ChainOfThought) withReasoningAlias(outputs map[string]any) map[string]a
 			return outputs
 		}
 	}
+	outputs = maps.Clone(outputs)
 	outputs[rationaleField] = value
 	return outputs
 }

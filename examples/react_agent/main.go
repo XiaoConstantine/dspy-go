@@ -304,15 +304,12 @@ func main() {
 	agent := react.NewReActAgent("demo-agent", "Research Assistant", opts...)
 
 	// Create typed signature for the agent
-	typedSignature := core.NewTypedSignature[ReActInput, ReActOutput]().WithInstruction(`You are a helpful research assistant with access to these tools:
+	signature := core.SignatureOf[ReActInput, ReActOutput]().WithInstruction(`You are a helpful research assistant with access to these tools:
 - search: Search for information (use exact name: "search")
 - calculator: Perform mathematical calculations (use exact name: "calculator")
 - summarize: Summarize text content (use exact name: "summarize")
 
 Always use the exact tool names as specified above. Use XML format for actions: <action><tool_name>toolname</tool_name><parameters>{"param": "value"}</parameters></action>`)
-
-	// Convert to legacy signature for compatibility
-	signature := typedSignature.ToLegacySignature()
 
 	// Initialize the agent with LLM and signature
 	err = agent.Initialize(llm, signature)

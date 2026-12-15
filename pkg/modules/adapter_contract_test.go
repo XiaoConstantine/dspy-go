@@ -516,6 +516,19 @@ func TestAdapterContract_ReActFinishChecksTheCurrentSignature(t *testing.T) {
 	var parseErr *dspyerrors.ParseError
 	require.ErrorAs(t, err, &parseErr)
 	assert.Equal(t, []string{"source"}, parseErr.MissingFields)
+
+	// A fallback must ask for the same fields and reject the same omissions.
+	react.MaxIters = 0
+	react.SetLLM(&scriptedLLM{replies: []string{
+		"<response><answer>579</answer></response>",
+		"<response><answer>579</answer><source>calculator</source></response>",
+	}})
+	_, err = react.Process(t.Context(), question)
+	require.ErrorAs(t, err, &parseErr)
+	assert.Equal(t, []string{"source"}, parseErr.MissingFields)
+	outputs, err := react.Process(t.Context(), question)
+	require.NoError(t, err)
+	assert.Equal(t, "calculator", outputs["source"])
 }
 
 func TestReActAdapter_IsSavedAndRestored(t *testing.T) {
@@ -524,20 +537,59 @@ func TestReActAdapter_IsSavedAndRestored(t *testing.T) {
 		return &program
 	}
 	path := filepath.Join(t.TempDir(), "program.json")
-	saved := NewReAct(qaSignature("answer"), addOnlyRegistry(t), 2).WithAdapter(adapters.NewJSONAdapter())
+	sig := qaSignature("answer")
+	sig.Inputs = append(sig.Inputs, core.InputField{Name: "conversation_context"})
+	// Older programs stored the text protocol inside the predictor instruction.
+	saved := NewReAct(sig, addOnlyRegistry(t), 2).WithAdapter(adapters.NewJSONAdapter())
+	saved.Predict.Signature.Instruction = reactInstructionPrefix + "Use the atlas"
 	require.NoError(t, core.SaveProgram(newProgram(saved), path))
 
-	restored := NewReAct(qaSignature("answer"), addOnlyRegistry(t), 2)
+	restored := NewReAct(sig.WithInstruction("Use memory"), addOnlyRegistry(t), 2)
 	require.NoError(t, core.LoadProgram(newProgram(restored), path))
+	assert.Equal(t, "Use the atlas", restored.Predict.GetSignature().Instruction)
+	require.NoError(t, core.SaveProgram(newProgram(restored), path))
+	resaved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(resaved), "CRITICAL REASONING RULES")
 	name, version := restored.GetAdapterInfo()
 	assert.Equal(t, "json", name)
 	assert.Equal(t, "v1", version)
+	model := &toolChatLLM{
+		BaseLLM: core.NewBaseLLM("test", "tools", []core.Capability{core.CapabilityChat, core.CapabilityToolCalling}, nil),
+		responses: []*core.ChatResponse{{
+			ToolCalls:    []core.ToolCall{{ID: "done", Name: "submit", Arguments: map[string]any{"answer": "Paris"}}},
+			FinishReason: core.FinishReasonToolCall,
+		}},
+	}
+	restored.SetLLM(model)
+	_, err = restored.Process(t.Context(), map[string]any{"question": "capital?", "conversation_context": "caller history"})
+	require.NoError(t, err)
+	require.Len(t, model.requests, 1)
+	assert.Contains(t, fmt.Sprint(model.requests[0].Messages), "caller history")
+	system := model.requests[0].Messages[0].Content[0].Text
+	assert.Contains(t, system, "Use the atlas")
+	assert.NotContains(t, system, "Use memory")
+	assert.NotContains(t, system, "CRITICAL REASONING RULES")
 
 	plainPath := filepath.Join(t.TempDir(), "plain.json")
 	require.NoError(t, core.SaveProgram(newProgram(NewReAct(qaSignature("answer"), addOnlyRegistry(t), 2)), plainPath))
 	raw, err := os.ReadFile(plainPath)
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), "adapter", "a program without an adapter records none")
+
+	text := NewReAct(qaSignature("answer"), addOnlyRegistry(t), 1)
+	text.Predict.Signature.Instruction = reactInstructionPrefix + "Use the atlas"
+	require.NoError(t, core.SaveProgram(newProgram(text), plainPath))
+	plain := NewReAct(qaSignature("answer"), addOnlyRegistry(t), 1)
+	require.NoError(t, core.LoadProgram(newProgram(plain), plainPath))
+	assert.Equal(t, "Use the atlas", plain.Predict.GetSignature().Instruction)
+	llm := newReplyLLM(t, "thought: checked\naction: <action><tool_name>Finish</tool_name></action>\nanswer: Paris")
+	plain.SetLLM(llm)
+	_, err = plain.Process(t.Context(), question)
+	require.NoError(t, err)
+	require.Len(t, llm.prompts, 1)
+	assert.Equal(t, 1, strings.Count(llm.prompts[0], "CRITICAL REASONING RULES"))
+	assert.Contains(t, llm.prompts[0], "Use the atlas")
 }
 
 func addOnlyRegistry(t *testing.T) *tools.InMemoryToolRegistry {

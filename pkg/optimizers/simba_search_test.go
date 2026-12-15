@@ -13,6 +13,57 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestReActDemoReplay(t *testing.T) {
+	var prompt string
+	s := newSIMBAScript(func(p string) string {
+		prompt = p
+		return "thought: checked the sum\naction: <action><tool_name>Finish</tool_name></action>\nanswer: 42"
+	})
+	r := modules.NewReAct(core.NewSignature([]core.InputField{{Name: "question"}}, []core.OutputField{{Field: core.NewField("answer")}}), nil, 2)
+	r.SetLLM(s.primaryModel.(core.LLM))
+	base := core.NewProgramFromModule("agent", r)
+	inputs := map[string]any{"question": "demo question"}
+	query := map[string]any{"question": "next question"}
+
+	t.Run("SIMBA replays the observed step", func(t *testing.T) {
+		out, traces, err := simbaTraceForward(t.Context(), base, inputs)
+		require.NoError(t, err)
+		variant, changed := s.appendDemo(base, simbaBucket{best: Trajectory{Prediction: out, PredictorTraces: traces, Score: 1}})
+		require.True(t, changed)
+		_, err = variant.Execute(t.Context(), query)
+		require.NoError(t, err)
+		assert.Contains(t, prompt, "question: demo question")
+		assert.Contains(t, prompt, "thought: checked the sum\naction: <action><tool_name>Finish</tool_name></action>")
+		assert.NotContains(t, prompt, "<nil>")
+	})
+
+	t.Run("Bootstrap replays the observed step", func(t *testing.T) {
+		b := NewBootstrapFewShot(func(_, _ map[string]any, _ context.Context) bool { return true }, 1)
+		variant, err := b.CompileLegacy(t.Context(), base, base, []map[string]any{inputs})
+		require.NoError(t, err)
+		_, err = variant.Execute(t.Context(), query)
+		require.NoError(t, err)
+		assert.Contains(t, prompt, "question: demo question")
+		assert.Contains(t, prompt, "thought: checked the sum\naction: <action><tool_name>Finish</tool_name></action>")
+		assert.NotContains(t, prompt, "<nil>")
+	})
+
+	t.Run("MIPRO task labels cannot demonstrate a text step", func(t *testing.T) {
+		demo := core.Example{Inputs: inputs, Outputs: map[string]any{"answer": "42"}}
+		variant := new(MIPRO).createCandidateProgram(base, map[string]any{"module_0_demos": 1.0}, [][]core.Example{nil, {demo}}, nil)
+		predict := variant.Modules["agent"].(*modules.ReAct).Predict
+		predict.SetInterceptors([]core.ModuleInterceptor{func(ctx context.Context, in map[string]any, info *core.ModuleInfo, next core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
+			assert.Empty(t, info.Demos, "middleware should see only demos used in the prompt")
+			return next(ctx, in, opts...)
+		}})
+		_, err := variant.Execute(t.Context(), query)
+		require.NoError(t, err)
+		assert.Contains(t, prompt, "question: next question")
+		assert.NotContains(t, prompt, "demo question")
+		assert.Equal(t, []core.Example{demo}, predict.GetDemos())
+	})
+}
+
 func TestSIMBAAppendsSuccessfulPredictorDemos(t *testing.T) {
 	for _, pipeline := range []bool{false, true} {
 		for _, xml := range []bool{false, true} {

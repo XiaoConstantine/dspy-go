@@ -2,9 +2,14 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"maps"
+	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/structtag"
 	"github.com/XiaoConstantine/dspy-go/pkg/utils"
 )
 
@@ -21,7 +26,10 @@ type Module interface {
 	// SetLLM sets the language model for the module
 	SetLLM(llm LLM)
 
-	// Clone creates a deep copy of the module
+	// Clone returns a module with independent optimizable state. Changing
+	// its signature, demonstrations, interceptors or model selection must
+	// not affect the original. Clones may share read-only data (including
+	// values inside examples) and concurrency-safe dependencies such as LLMs.
 	Clone() Module
 
 	// GetDisplayName returns a human-readable name for this module instance
@@ -155,19 +163,13 @@ func (bm *BaseModule) Process(ctx context.Context, inputs map[string]any, opts .
 	return nil, errors.New(errors.UnsupportedOperation, "Process method not implemented")
 }
 
-// Clone creates a deep copy of the BaseModule.
+// Clone copies the editable fields and interceptor list, sharing the LLM.
 func (bm *BaseModule) Clone() Module {
-	// Deep copy interceptors
-	interceptors := make([]ModuleInterceptor, len(bm.interceptors))
-	copy(interceptors, bm.interceptors)
-
-	return &BaseModule{
-		Signature:    bm.Signature,
-		LLM:          bm.LLM, // Note: This is a shallow copy of the LLM
-		DisplayName:  bm.DisplayName,
-		ModuleType:   bm.ModuleType,
-		interceptors: interceptors,
-	}
+	clone := *bm
+	clone.Signature.Inputs = slices.Clone(bm.Signature.Inputs)
+	clone.Signature.Outputs = slices.Clone(bm.Signature.Outputs)
+	clone.interceptors = slices.Clone(bm.interceptors)
+	return &clone
 }
 
 // ProcessWithInterceptors executes the module's logic with interceptor support.
@@ -247,10 +249,11 @@ func (bm *BaseModule) FormatOutputs(outputs map[string]any) map[string]any {
 	return formattedOutputs
 }
 
-// SubModuleProvider is implemented by modules built from other modules, such
-// as ChainOfThought or ReAct. Optimizers and SaveProgram walk sub-modules to
-// reach every predictor in a program, so GetSubModules must return the live
-// sub-modules (not copies) in the same order on every call.
+// SubModuleProvider exposes a composite's children to optimizers and SaveProgram.
+// GetSubModules must return the live children used by Process in stable order.
+// Clone must copy those children independently, preserving that order.
+// Program optimizers tune only Predict instances reachable through this tree.
+// A signature alone does not make a custom module trainable.
 type SubModuleProvider interface {
 	GetSubModules() []Module
 }
@@ -347,7 +350,8 @@ func (mc *ModuleChain) GetSubModules() []Module {
 	return mc.Modules
 }
 
-// Clone deep-copies the module chain and its child modules.
+// Clone clones each position independently, even when two positions use
+// the same module, so optimizers can tune them separately.
 func (mc *ModuleChain) Clone() Module {
 	modules := make([]Module, len(mc.Modules))
 	for i, module := range mc.Modules {
@@ -363,55 +367,80 @@ func (mc *ModuleChain) Clone() Module {
 	}
 }
 
-// ProcessTyped provides type-safe module processing using generics.
+// ProcessTyped converts between Go values and a module's input and output maps.
 func ProcessTyped[TInput, TOutput any](ctx context.Context, module Module, inputs TInput, opts ...Option) (TOutput, error) {
-	var zero TOutput
-
-	// Convert typed inputs to legacy format
-	legacyInputs, err := utils.ConvertTypedInputsToLegacy(inputs)
-	if err != nil {
-		return zero, err
-	}
-
-	// Call the legacy Process method
-	legacyOutputs, err := module.Process(ctx, legacyInputs, opts...)
-	if err != nil {
-		return zero, err
-	}
-
-	// Convert legacy outputs to typed format
-	typedOutputs, err := utils.ConvertLegacyOutputsToTyped[TOutput](legacyOutputs)
-	if err != nil {
-		return zero, err
-	}
-
-	return typedOutputs, nil
+	return processTyped[TOutput](ctx, module, inputs, false, opts...)
 }
 
-// ProcessTypedWithValidation provides type-safe processing with signature validation.
+// ProcessTypedWithValidation requires non-optional outputs under their signature
+// names, even when map conversion alone would accept the Go field name. Fields
+// tagged required also reject empty strings and nil values, but allow false and 0.
 func ProcessTypedWithValidation[TInput, TOutput any](ctx context.Context, module Module, inputs TInput, opts ...Option) (TOutput, error) {
-	var zero TOutput
+	return processTyped[TOutput](ctx, module, inputs, true, opts...)
+}
 
-	// Create typed signature for validation (cached for performance)
-	typedSig := NewTypedSignatureCached[TInput, TOutput]()
-
-	// Validate inputs
-	if err := typedSig.ValidateInput(inputs); err != nil {
-		return zero, err
+func processTyped[O any](ctx context.Context, module Module, inputs any, validate bool, opts ...Option) (O, error) {
+	var zero O
+	if validate {
+		if err := validateRequiredFields(inputs, "input"); err != nil {
+			return zero, errors.WithFields(errors.Wrap(err, errors.ValidationFailed, "typed input validation failed"),
+				errors.Fields{"module": module.GetModuleType(), "type": fmt.Sprintf("%T", inputs)})
+		}
 	}
-
-	// Process with type conversion
-	result, err := ProcessTyped[TInput, TOutput](ctx, module, inputs, opts...)
+	in, err := utils.ConvertTypedInputsToLegacy(inputs)
+	if err != nil {
+		return zero, errors.WithFields(errors.Wrap(err, errors.InvalidInput, "failed to convert typed inputs"),
+			errors.Fields{"module": module.GetModuleType(), "type": fmt.Sprintf("%T", inputs)})
+	}
+	out, err := module.Process(ctx, in, opts...)
 	if err != nil {
 		return zero, err
 	}
-
-	// Validate outputs
-	if err := typedSig.ValidateOutput(result); err != nil {
-		return zero, err
+	if validate {
+		if missing := SignatureOf[struct{}, O]().MissingOutputs(out); len(missing) != 0 {
+			return zero, errors.WithFields(errors.New(errors.ValidationFailed, "typed output validation failed: missing required fields: "+strings.Join(missing, ", ")),
+				errors.Fields{"module": module.GetModuleType(), "type": fmt.Sprintf("%T", zero)})
+		}
 	}
-
+	result, err := utils.ConvertLegacyOutputsToTyped[O](out)
+	if err != nil {
+		return zero, errors.WithFields(errors.Wrap(err, errors.InvalidResponse, "failed to convert legacy outputs"),
+			errors.Fields{"module": module.GetModuleType(), "type": fmt.Sprintf("%T", zero), "outputs": out})
+	}
+	if validate {
+		if err := validateRequiredFields(result, "output"); err != nil {
+			return zero, errors.WithFields(errors.Wrap(err, errors.ValidationFailed, "typed output validation failed"),
+				errors.Fields{"module": module.GetModuleType(), "type": fmt.Sprintf("%T", zero)})
+		}
+	}
 	return result, nil
+}
+
+func validateRequiredFields(value any, direction string) error {
+	v := reflect.Indirect(reflect.ValueOf(value))
+	if !v.IsValid() {
+		return fmt.Errorf("%s cannot be nil", direction)
+	}
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	for sf := range v.Type().Fields() {
+		if !sf.IsExported() {
+			continue
+		}
+		name, presence := structtag.Parse(sf)
+		if presence != "required" {
+			continue
+		}
+		field := v.FieldByIndex(sf.Index)
+		switch field.Kind() {
+		case reflect.String, reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
+			if field.IsZero() {
+				return fmt.Errorf("required %s field '%s' cannot be empty", direction, name)
+			}
+		}
+	}
+	return nil
 }
 
 // ShallowCopyMap returns a shallow copy of the provided map.

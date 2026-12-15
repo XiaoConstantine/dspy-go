@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/schema"
 	"github.com/XiaoConstantine/dspy-go/pkg/logging"
 )
 
@@ -98,7 +99,7 @@ func StructuredOutputInterceptor(config StructuredOutputConfig) core.ModuleInter
 		}
 
 		// Transform the JSON result into the expected output format
-		return transformJSONResult(result, signature, config)
+		return schema.TransformJSONResult(result, signature, config.StrictSchema)
 	}
 }
 
@@ -111,7 +112,9 @@ func supportsJSONOutput(llm core.CapabilityProvider) bool {
 func resolveModuleOptions(info *core.ModuleInfo, opts []core.Option) *core.ModuleOptions {
 	callOptions := &core.ModuleOptions{}
 	for _, opt := range opts {
-		opt(callOptions)
+		if opt != nil {
+			opt(callOptions)
+		}
 	}
 	if info == nil {
 		return callOptions
@@ -205,32 +208,6 @@ func getJSONType(fieldType core.FieldType) string {
 	}
 }
 
-// transformJSONResult maps the JSON response to the expected output format.
-func transformJSONResult(result map[string]any, signature core.Signature, config StructuredOutputConfig) (map[string]any, error) {
-	output := make(map[string]any)
-
-	// Map each output field from the JSON result
-	for _, outputField := range signature.Outputs {
-		if value, ok := result[outputField.Name]; ok {
-			output[outputField.Name] = value
-		} else if config.StrictSchema {
-			return nil, fmt.Errorf("missing required field '%s' in JSON response", outputField.Name)
-		} else {
-			// Set empty string for missing optional fields
-			output[outputField.Name] = ""
-		}
-	}
-
-	// Also include any extra fields from the response (for flexibility)
-	for key, value := range result {
-		if _, exists := output[key]; !exists {
-			output[key] = value
-		}
-	}
-
-	return output, nil
-}
-
 // ChainOfThoughtStructuredConfig extends StructuredOutputConfig for CoT-specific settings.
 type ChainOfThoughtStructuredConfig struct {
 	StructuredOutputConfig
@@ -287,14 +264,17 @@ func ChainOfThoughtStructuredInterceptor(config ChainOfThoughtStructuredConfig) 
 		}
 
 		// Transform result, ensuring reasoning is captured
-		output, err := transformJSONResult(result, signature, config.StructuredOutputConfig)
+		output, err := schema.TransformJSONResult(result, signature, config.StrictSchema)
 		if err != nil {
 			return nil, err
 		}
 
-		// Add reasoning to output if present and configured
-		if reasoning, ok := result[reasoningField]; ok && config.IncludeReasoningInOutput {
-			output[reasoningField] = reasoning
+		// TransformJSONResult keeps extra fields. Suppress only the generated
+		// reasoning field, never an output the caller explicitly requested.
+		if !config.IncludeReasoningInOutput && !slices.ContainsFunc(signature.Outputs, func(f core.OutputField) bool {
+			return f.Name == reasoningField
+		}) {
+			delete(output, reasoningField)
 		}
 
 		return output, nil

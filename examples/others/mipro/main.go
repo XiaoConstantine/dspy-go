@@ -137,60 +137,8 @@ func RunMIPROExample(apiKey string) {
 		logger.Fatalf(ctx, "Optimization failed: %v", err)
 	}
 
-	logger.Info(ctx, "Examining optimized program...")
-
-	if len(optimizedProgram.Modules) == 0 {
-		logger.Fatal(ctx, "Optimized program has no modules!")
-	}
-	// Check if modules exist
-	if len(optimizedProgram.Modules) == 0 {
-		logger.Warn(ctx, "Optimized program has no modules!")
-	}
-
-	// Check each module
-	for name, module := range optimizedProgram.Modules {
-		logger.Info(ctx, "Found module %s in optimized program", name)
-		if module == nil {
-			logger.Warn(ctx, "Module %s is nil!", name)
-		} else {
-			signature := module.GetSignature()
-			logger.Info(ctx, "Module %s signature: %+v", name, signature)
-		}
-	}
-	optimizedCot := optimizedProgram.Modules["cot"]
-	optimizedExtractor := optimizedProgram.Modules["extractor"]
-
-	// Create a new program with these modules and a proper forward function
-	finalProgram := core.NewProgramWithForwardFactory(
-		map[string]core.Module{
-			"cot":       optimizedCot,
-			"extractor": optimizedExtractor,
-		},
-		func(bound map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			optimizedCot := bound["cot"]
-			optimizedExtractor := bound["extractor"]
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				// First run the optimized chain of thought
-				cotResult, err := optimizedCot.Process(ctx, inputs)
-				if err != nil {
-					return nil, fmt.Errorf("chain of thought failed: %w", err)
-				}
-
-				// Map field names properly
-				extractorInput := map[string]any{
-					"prompt": cotResult["completion"],
-				}
-
-				// Then extract the answer
-				return optimizedExtractor.Process(ctx, extractorInput)
-			}
-		},
-	)
-
 	logger.Info(ctx, "Optimization complete!")
-
-	// Use finalProgram instead of optimizedProgram for evaluation
-	runEvaluation(ctx, finalProgram, valExamples, logger)
+	runEvaluation(ctx, optimizedProgram, valExamples, logger)
 }
 
 // toExamples converts GSM8K records into optimizer examples.

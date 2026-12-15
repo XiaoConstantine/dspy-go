@@ -13,11 +13,19 @@ import (
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 )
 
+// Explicit XML middleware takes precedence over Predict's inner defaults.
+// Scope each phase to this invocation so nested modules still run their own.
+type xmlFormatKey struct{}
+type xmlParseKey struct{}
+
 // XMLFormatModuleInterceptor modifies module inputs to request XML-formatted responses.
 // This interceptor operates on the input side, injecting XML formatting instructions
 // into the prompt to guide the LLM to produce structured XML output.
 func XMLFormatModuleInterceptor(config XMLConfig) core.ModuleInterceptor {
 	return func(ctx context.Context, inputs map[string]any, info *core.ModuleInfo, handler core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
+		if ctx.Value(xmlFormatKey{}) == info {
+			return handler(ctx, inputs, opts...)
+		}
 		// Create modified inputs with XML formatting instructions
 		modifiedInputs := make(map[string]any)
 		for k, v := range inputs {
@@ -32,9 +40,7 @@ func XMLFormatModuleInterceptor(config XMLConfig) core.ModuleInterceptor {
 			return nil, fmt.Errorf("failed to inject XML instructions: %w", err)
 		}
 
-		// Call the next handler with modified inputs
-		results, err := handler(ctx, modifiedInputs, opts...)
-		return results, err
+		return handler(context.WithValue(ctx, xmlFormatKey{}, info), modifiedInputs, opts...)
 	}
 }
 
@@ -48,8 +54,10 @@ func XMLParseModuleInterceptor(config XMLConfig) core.ModuleInterceptor {
 	}
 
 	return func(ctx context.Context, inputs map[string]any, info *core.ModuleInfo, handler core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
-		// Call the handler first to get the raw outputs
-		outputs, err := handler(ctx, inputs, opts...)
+		if ctx.Value(xmlParseKey{}) == info {
+			return handler(ctx, inputs, opts...)
+		}
+		outputs, err := handler(context.WithValue(ctx, xmlParseKey{}, info), inputs, opts...)
 		if err != nil {
 			return nil, err
 		}
@@ -618,11 +626,15 @@ func getTypeHint(fieldType core.FieldType) string {
 	}
 }
 
-// XMLHelpers provides utility functions for working with XML interceptors
-
-// ApplyXMLInterceptors applies XML format and parse interceptors to a module.
-// This is a convenience function for modules that implement InterceptableModule.
+// ApplyXMLInterceptors selects native XML output when available. Other
+// interceptable modules get XML formatting and parsing as middleware.
 func ApplyXMLInterceptors(module core.Module, config XMLConfig) error {
+	// A predictor must return the raw reply to the XML parser, not first
+	// consume it with its text parser or another output format.
+	if m, ok := module.(interface{ SetXMLConfig(XMLConfig) }); ok {
+		m.SetXMLConfig(config)
+		return nil
+	}
 	if interceptableModule, ok := module.(core.InterceptableModule); ok {
 		xmlInterceptor := XMLModuleInterceptor(config)
 		existing := interceptableModule.GetInterceptors()

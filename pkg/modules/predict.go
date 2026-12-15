@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/adapters"
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/interceptors"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/schema"
 	"github.com/XiaoConstantine/dspy-go/pkg/logging"
-	"github.com/XiaoConstantine/dspy-go/pkg/utils"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
 )
@@ -20,11 +23,13 @@ type Predict struct {
 	core.BaseModule
 	Demos          []core.Example
 	defaultOptions *core.ModuleOptions
+	// Trim this prefix when restoring instructions from older ReAct programs.
+	legacyInstructionPrefix string
 
-	// XML output configuration
 	xmlConfig              *interceptors.XMLConfig
-	enableXMLMode          bool
+	xmlInterceptor         core.ModuleInterceptor
 	structuredOutputConfig *interceptors.StructuredOutputConfig
+	structuredCoTConfig    *interceptors.ChainOfThoughtStructuredConfig
 
 	// adapter is the structured-output adapter chosen with WithAdapter. When it
 	// is nil, the module formats and parses as it did before adapters existed.
@@ -49,7 +54,6 @@ var _ core.AdapterConsumer = (*Predict)(nil)
 func NewPredict(signature core.Signature) *Predict {
 	baseModule := core.NewModule(signature)
 	baseModule.ModuleType = "Predict"
-	baseModule.DisplayName = "" // Will be set by user or derived from context
 
 	p := &Predict{
 		BaseModule: *baseModule,
@@ -88,9 +92,8 @@ func (p *Predict) WithDefaultOptions(opts ...core.Option) *Predict {
 // ErrContentFiltered); a reply that cannot be parsed is never returned as an
 // empty field or a raw "response" value.
 //
-// The adapter replaces the module's output mode. Like WithTextOutput and
-// WithStructuredOutput, it removes every interceptor on the module, so add
-// interceptors after calling it. A nil adapter restores text parsing.
+// The adapter replaces the output mode without changing user interceptors.
+// A nil adapter restores text parsing.
 func (p *Predict) WithAdapter(adapter core.Adapter) *Predict {
 	p.WithTextOutput()
 	p.adapter = adapter
@@ -139,26 +142,21 @@ func builtinAdapter(name string) (core.Adapter, error) {
 
 // IsXMLModeEnabled returns true if XML mode is enabled for this module.
 func (p *Predict) IsXMLModeEnabled() bool {
-	return p.enableXMLMode
+	return p.xmlConfig != nil
 }
 
-// WithXMLOutput enables XML interceptor-based output formatting.
-// This provides structured XML output with validation, security features, and error handling.
+// WithXMLOutput selects XML formatting and parsing independently of user interceptors.
 func (p *Predict) WithXMLOutput(config interceptors.XMLConfig) *Predict {
-	p.enableXMLMode = true
-	p.structuredOutputConfig = nil
-	p.adapter = nil
-	p.xmlConfig = &config
-
-	// Apply the combined XML interceptor (format + parse)
-	xmlInterceptor := interceptors.XMLModuleInterceptor(config)
-
-	// Combine with existing interceptors if any
-	existingInterceptors := p.GetInterceptors()
-	allInterceptors := append(existingInterceptors, xmlInterceptor)
-	p.SetInterceptors(allInterceptors)
-
+	p.SetXMLConfig(config)
 	return p
+}
+
+// SetXMLConfig selects XML output without changing user interceptors.
+func (p *Predict) SetXMLConfig(config interceptors.XMLConfig) {
+	p.WithTextOutput()
+	config.CustomTags = maps.Clone(config.CustomTags)
+	p.xmlConfig = &config
+	p.xmlInterceptor = interceptors.XMLModuleInterceptor(config)
 }
 
 // WithStructuredOutput enables native JSON structured output instead of text parsing.
@@ -185,191 +183,111 @@ func (p *Predict) WithStructuredOutput() *Predict {
 
 // WithStructuredOutputConfig enables structured output with custom configuration.
 func (p *Predict) WithStructuredOutputConfig(config interceptors.StructuredOutputConfig) *Predict {
-	p.enableXMLMode = false
-	p.xmlConfig = nil
-	p.adapter = nil
+	p.WithTextOutput()
 	p.structuredOutputConfig = &config
-	// Predict executes JSON mode explicitly so its complete prompt state (notably
-	// demonstrations) is available and fallback cannot inherit XML raw mode.
-	p.SetInterceptors([]core.ModuleInterceptor{})
 	return p
 }
 
-// WithTextOutput disables XML output and uses traditional text-based parsing.
-// This is an escape hatch for users who prefer the original behavior.
-//
-// IMPORTANT: This method currently removes ALL interceptors from the module,
-// not just XML-related ones. This means any custom interceptors you've configured
-// (such as logging, caching, or metrics) will also be removed.
-//
-// TODO(#interceptor-preservation): Implement selective removal of only XML interceptors.
-// This requires an interceptor identification mechanism since interceptors are function types.
-// Possible solutions:
-//  1. Wrap interceptors in a struct with metadata
-//  2. Maintain a separate list of XML interceptor indices
-//  3. Use a registry pattern for interceptor management
-//
-// Until this is fixed, if you need to preserve custom interceptors:
-//  1. Save your interceptors before calling WithTextOutput()
-//  2. Re-add them after calling WithTextOutput()
-//
-// Example workaround:
-//
-//	customInterceptors := predict.GetInterceptors()[:2] // Save first 2 custom interceptors
-//	predict.WithTextOutput()
-//	predict.SetInterceptors(customInterceptors) // Re-add them
+// WithTextOutput selects text parsing without changing user interceptors.
 func (p *Predict) WithTextOutput() *Predict {
-	p.enableXMLMode = false
 	p.xmlConfig = nil
+	p.xmlInterceptor = nil
 	p.structuredOutputConfig = nil
+	p.structuredCoTConfig = nil
 	p.adapter = nil
-
-	// WARNING: This clears ALL interceptors, not just XML ones
-	// See TODO above for future improvement
-	p.SetInterceptors([]core.ModuleInterceptor{})
-
 	return p
 }
 
-func (p *Predict) Process(ctx context.Context, inputs map[string]any, opts ...core.Option) (outputs map[string]any, err error) {
-	// Observe XML after the interceptor has parsed it, exactly once.
-	if p.enableXMLMode && p.structuredOutputConfig == nil {
-		return p.ProcessWithInterceptors(ctx, inputs, nil, opts...)
-	}
-	if record := predictionRecorder(ctx, p, inputs); record != nil {
+// Process runs the configured interceptors in every output mode.
+func (p *Predict) Process(ctx context.Context, inputs map[string]any, opts ...core.Option) (map[string]any, error) {
+	return p.ProcessWithInterceptors(ctx, inputs, nil, opts...)
+}
+
+// ProcessWithInterceptors uses the configured chain for nil and skips it for an empty slice.
+func (p *Predict) ProcessWithInterceptors(ctx context.Context, inputs map[string]any, interceptors []core.ModuleInterceptor, opts ...core.Option) (map[string]any, error) {
+	return p.runPrediction(ctx, inputs, p, p.processCore, interceptors, opts...)
+}
+
+// Record the outer module's result once, even if an interceptor skips generation.
+// For ReAct, p identifies the trainable predictor while module supplies the
+// current step's signature and demonstrations to middleware.
+func (p *Predict) runPrediction(ctx context.Context, inputs map[string]any, module interface {
+	core.Module
+	core.DemoProvider
+}, next core.ModuleHandler, chain []core.ModuleInterceptor, opts ...core.Option) (outputs map[string]any, err error) {
+	if record := predtrace.Record(ctx, p, module, inputs); record != nil {
 		defer func() { record(outputs, err) }()
 	}
-	if p.adapter != nil {
-		return p.executeAdapterGeneration(ctx, inputs, opts...)
+	if chain == nil {
+		chain = p.GetInterceptors()
 	}
-	if p.structuredOutputConfig != nil {
-		return p.executeStructuredGeneration(ctx, inputs, opts...)
+	if len(chain) == 0 && p.xmlConfig == nil && p.structuredCoTConfig == nil {
+		return next(ctx, inputs, opts...)
 	}
-
-	// Use the shared core implementation with non-XML output formatting
-	return p.executeGeneration(ctx, inputs, false, opts...)
-}
-
-func (p *Predict) executeStructuredGeneration(ctx context.Context, inputs map[string]any, opts ...core.Option) (map[string]any, error) {
-	if err := p.ValidateInputs(inputs); err != nil {
-		return nil, errors.Wrap(err, errors.ValidationFailed, "input validation failed")
-	}
-	llm, err := p.resolveLLM(ctx)
-	if err != nil {
-		return nil, err
-	}
-	callOptions := &core.ModuleOptions{}
-	for _, opt := range opts {
-		opt(callOptions)
-	}
-	finalOptions := p.defaultOptions.MergeWith(callOptions)
-	if finalOptions.StreamHandler != nil || !llmSupportsJSON(llm) {
-		return p.executeGeneration(ctx, inputs, false, opts...)
-	}
-	signature := p.GetSignature()
-	// Start with Predict's ordinary prompt to retain demonstrations and the
-	// signature instruction, then append the JSON contract.
-	prompt := formatPrompt(signature, p.Demos, inputs) + "\n\n" +
-		interceptors.BuildStructuredPrompt(inputs, signature, *p.structuredOutputConfig)
-	core.RecordLLMCall(ctx, llm)
-	result, err := llm.GenerateWithJSON(ctx, prompt, finalOptions.GenerateOptions...)
-	if err != nil {
-		return p.executeGeneration(ctx, inputs, false, opts...)
-	}
-	outputs := make(map[string]any, len(signature.Outputs))
-	for _, field := range signature.Outputs {
-		value, ok := result[field.Name]
-		if !ok && p.structuredOutputConfig.StrictSchema {
-			return nil, fmt.Errorf("missing required field '%s' in JSON response", field.Name)
-		}
-		if !ok {
-			value = ""
-		}
-		outputs[field.Name] = value
-	}
-	// Match StructuredOutputInterceptor's compatibility behavior: provider- or
-	// application-specific fields remain available to callers.
-	for key, value := range result {
-		if _, exists := outputs[key]; !exists {
-			outputs[key] = value
-		}
-	}
-	return outputs, nil
-}
-
-func llmSupportsJSON(llm core.LLM) bool {
-	for _, capability := range llm.Capabilities() {
-		if capability == core.CapabilityJSON {
-			return true
-		}
-	}
-	return false
-}
-
-// ProcessWithInterceptors executes the Predict module's logic with interceptor support.
-func (p *Predict) ProcessWithInterceptors(ctx context.Context, inputs map[string]any, interceptors []core.ModuleInterceptor, opts ...core.Option) (outputs map[string]any, err error) {
-	if record := predictionRecorder(ctx, p, inputs); record != nil {
-		defer func() { record(outputs, err) }()
-	}
-	if interceptors == nil {
-		interceptors = p.GetInterceptors()
-	}
-	// The demonstrations and the adapter are part of what the module asks the
-	// model, so interceptors that key on the module, such as the caching one,
-	// can tell an optimized or reconfigured module from the original.
-	info := core.NewModuleInfo(p.GetDisplayName(), p.GetModuleType(), p.GetSignature()).
+	info := core.NewModuleInfo(module.GetDisplayName(), module.GetModuleType(), module.GetSignature()).
 		WithLLM(p.LLM).
 		WithDefaultOptions(p.defaultOptions).
-		WithDemos(p.Demos)
-	if p.adapter != nil {
+		WithDemos(module.GetDemos())
+	// Keep the output mode inside user middleware, so even an empty chain
+	// parses the reply and caches distinguish formats and their settings.
+	switch {
+	case p.xmlConfig != nil:
+		info = info.WithMetadata("xml", *p.GetXMLConfig())
+		chain = append(slices.Clip(chain), p.xmlInterceptor)
+	case p.structuredCoTConfig != nil:
+		info = info.WithMetadata("structured_cot", *p.structuredCoTConfig)
+		chain = append(slices.Clip(chain), interceptors.ChainOfThoughtStructuredInterceptor(*p.structuredCoTConfig))
+	case p.structuredOutputConfig != nil:
+		info = info.WithMetadata("structured_output", *p.structuredOutputConfig)
+	case p.adapter != nil:
 		info = info.WithMetadata("adapter", p.adapter.Name()).
 			WithMetadata("adapter_version", p.adapter.Version())
+	default:
+		info = info.WithMetadata("output_mode", "text")
 	}
-	return core.ChainModuleInterceptors(interceptors...)(ctx, inputs, info, p.processCore, opts...)
+	return core.ChainModuleInterceptors(chain...)(ctx, inputs, info, next, opts...)
 }
 
-// processCore handles the core prediction logic for interceptor pipeline.
-// When called via ProcessWithInterceptors, XML interceptors handle response parsing.
-func (p *Predict) processCore(ctx context.Context, inputs map[string]any, opts ...core.Option) (map[string]any, error) {
-	if p.adapter != nil {
-		return p.executeAdapterGeneration(ctx, inputs, opts...)
-	}
-	if p.structuredOutputConfig != nil {
-		return p.executeStructuredGeneration(ctx, inputs, opts...)
-	}
-	// For XML mode via interceptors, return raw response for XML interceptor to parse
-	return p.executeGeneration(ctx, inputs, p.enableXMLMode, opts...)
-}
-
-// executeAdapterGeneration runs one call through the adapter chosen with
-// WithAdapter, which formats the request, calls the model, and parses and
-// validates the reply.
-func (p *Predict) executeAdapterGeneration(ctx context.Context, inputs map[string]any, opts ...core.Option) (map[string]any, error) {
+func (p *Predict) callOptions(opts []core.Option) *core.ModuleOptions {
 	callOptions := &core.ModuleOptions{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(callOptions)
 		}
 	}
-	finalOptions := p.defaultOptions.MergeWith(callOptions)
+	return p.defaultOptions.MergeWith(callOptions)
+}
 
+func (p *Predict) processCore(ctx context.Context, inputs map[string]any, opts ...core.Option) (outputs map[string]any, err error) {
+	options := p.callOptions(opts)
+	operation := "Predict"
+	if options.StreamHandler != nil && p.adapter == nil {
+		operation = "PredictStream"
+	}
 	displayName := p.GetDisplayName()
-	if displayName == "" || displayName == "BaseModule" {
-		displayName = "Predict"
+	if displayName == p.GetModuleType() {
+		displayName = operation
 	}
-	adapter := p.adapter
 	metadata := map[string]any{
-		"module_type":     p.GetModuleType(),
-		"module_config":   p.GetSignature().String(),
-		"adapter":         adapter.Name(),
-		"adapter_version": adapter.Version(),
+		"module_type":   p.GetModuleType(),
+		"module_config": p.GetSignature().String(),
 	}
-	ctx, span := core.StartSpanWithContext(ctx, "Predict", displayName, metadata)
-	defer core.EndSpan(ctx)
+	if p.adapter != nil {
+		metadata["adapter"] = p.adapter.Name()
+		metadata["adapter_version"] = p.adapter.Version()
+	}
+	ctx, span := core.StartSpanWithContext(ctx, operation, displayName, metadata)
+	defer func() {
+		if err != nil {
+			span.WithError(err)
+		} else if !p.IsXMLModeEnabled() {
+			span.WithAnnotation("outputs", outputs)
+		}
+		core.EndSpan(ctx)
+	}()
 	span.WithAnnotation("inputs", inputs)
 
 	if err := p.ValidateInputs(inputs); err != nil {
-		span.WithError(err)
 		return nil, errors.WithFields(
 			errors.Wrap(err, errors.ValidationFailed, "input validation failed"),
 			errors.Fields{
@@ -380,30 +298,52 @@ func (p *Predict) executeAdapterGeneration(ctx context.Context, inputs map[strin
 
 	llm, err := p.resolveLLM(ctx)
 	if err != nil {
-		span.WithError(err)
 		return nil, err
 	}
 
-	var adapterOpts core.AdapterCallOptions
-	if finalOptions != nil {
-		adapterOpts.GenerateOptions = finalOptions.GenerateOptions
-		adapterOpts.StreamHandler = finalOptions.StreamHandler
+	if p.adapter != nil {
+		return p.executeAdapterGeneration(ctx, llm, inputs, options, span)
 	}
+	sig := p.GetSignature()
+	if config := p.structuredOutputConfig; config != nil && options.StreamHandler == nil && core.HasCapability(llm, core.CapabilityJSON) {
+		prompt := formatPrompt(sig, p.Demos, inputs) + "\n\n" + interceptors.BuildStructuredPrompt(inputs, sig, *config)
+		core.RecordLLMCall(ctx, llm)
+		result, err := llm.GenerateWithJSON(ctx, prompt, options.GenerateOptions...)
+		if err == nil {
+			return schema.TransformJSONResult(result, sig, config.StrictSchema)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// A failed JSON request falls through to ordinary generation.
+	}
+	resp, err := p.callLLM(ctx, llm, sig, inputs, options)
+	if err != nil {
+		return nil, err
+	}
+	recordTokenUsage(ctx, resp.Usage)
+	if p.IsXMLModeEnabled() && options.StreamHandler == nil {
+		return map[string]any{"response": resp.Content}, nil
+	}
+	outputs = p.FormatOutputs(parseCompletion(stripMarkdown(resp.Content, sig), sig))
+	if p.IsXMLModeEnabled() {
+		// Streaming XML interceptors receive both the fields and the original reply.
+		outputs["__raw_response"] = resp.Content
+	}
+	return outputs, nil
+}
 
-	res, err := adapter.Call(ctx, llm, p.GetSignature(), p.Demos, inputs, adapterOpts)
+func (p *Predict) executeAdapterGeneration(ctx context.Context, llm core.LLM, inputs map[string]any, options *core.ModuleOptions, span *core.Span) (map[string]any, error) {
+	res, err := p.adapter.Call(ctx, llm, p.GetSignature(), p.Demos, inputs, core.AdapterCallOptions{
+		GenerateOptions: options.GenerateOptions,
+		StreamHandler:   options.StreamHandler,
+	})
 	if err != nil {
 		annotateAdapterError(span, err)
-		span.WithError(err)
 		return nil, err
 	}
 
-	if res.Usage != nil {
-		recordTokenUsage(ctx, &core.TokenUsage{
-			PromptTokens:     res.Usage.PromptTokens,
-			CompletionTokens: res.Usage.CompletionTokens,
-			TotalTokens:      res.Usage.TotalTokens,
-		})
-	}
+	recordTokenUsage(ctx, res.Usage)
 
 	span.WithAnnotation("adapter", res.AdapterName)
 	span.WithAnnotation("fallback_used", res.FallbackUsed)
@@ -411,15 +351,6 @@ func (p *Predict) executeAdapterGeneration(ctx context.Context, inputs map[strin
 		span.WithAnnotation("schema_enforcement", res.SchemaEnforcement)
 	}
 	span.WithAnnotation("cache_hit", res.CacheHit)
-	span.WithAnnotation("outputs", res.Outputs)
-
-	recordPredictionTraceMeta(ctx, p, inputs, res.Outputs, PredictionTraceMeta{
-		AdapterName:       res.AdapterName,
-		AdapterVersion:    res.AdapterVersion,
-		FallbackUsed:      res.FallbackUsed,
-		SchemaEnforcement: res.SchemaEnforcement,
-		CacheHit:          res.CacheHit,
-	})
 
 	return res.Outputs, nil
 }
@@ -434,60 +365,6 @@ func annotateAdapterError(span *core.Span, err error) {
 	span.WithAnnotation("refused", stderrors.Is(err, errors.ErrRefused))
 }
 
-// executeGeneration contains the shared generation logic for both Process and processCore.
-// The returnRawForXML parameter controls whether to return raw LLM response (for XML interceptor parsing)
-// or parsed/formatted outputs (for traditional text mode).
-func (p *Predict) executeGeneration(ctx context.Context, inputs map[string]any, returnRawForXML bool, opts ...core.Option) (map[string]any, error) {
-	callOptions := &core.ModuleOptions{}
-	for _, opt := range opts {
-		opt(callOptions)
-	}
-
-	finalOptions := p.defaultOptions.MergeWith(callOptions)
-
-	if callOptions.StreamHandler != nil {
-		return p.processWithStreaming(ctx, inputs, callOptions.StreamHandler, finalOptions)
-	}
-
-	// Use semantic name if set, otherwise fall back to operation name
-	displayName := p.GetDisplayName()
-	if displayName == "" || displayName == "BaseModule" {
-		displayName = "Predict"
-	}
-
-	metadata := map[string]any{
-		"module_type":   p.GetModuleType(),
-		"module_config": p.GetSignature().String(),
-	}
-	ctx, span := core.StartSpanWithContext(ctx, "Predict", displayName, metadata)
-	defer core.EndSpan(ctx)
-	span.WithAnnotation("inputs", inputs)
-
-	if err := p.ValidateInputs(inputs); err != nil {
-		span.WithError(err)
-		return nil, errors.WithFields(
-			errors.Wrap(err, errors.ValidationFailed, "input validation failed"),
-			errors.Fields{
-				"module": "Predict",
-				"inputs": inputs,
-			})
-	}
-
-	signature := p.GetSignature()
-
-	// Execute generation (multimodal or text-based)
-	resp, err := p.callLLM(ctx, signature, inputs, finalOptions, span)
-	if err != nil {
-		return nil, err
-	}
-
-	// Track token usage
-	p.trackTokenUsage(ctx, resp)
-
-	// Format output based on mode
-	return p.formatResponse(ctx, resp.Content, signature, returnRawForXML, span)
-}
-
 func (p *Predict) resolveLLM(ctx context.Context) (core.LLM, error) {
 	info := core.NewModuleInfo(p.GetDisplayName(), p.GetModuleType(), p.GetSignature()).WithLLM(p.LLM)
 	llm := core.ResolveDefaultLLM(ctx, info)
@@ -498,23 +375,26 @@ func (p *Predict) resolveLLM(ctx context.Context) (core.LLM, error) {
 }
 
 // callLLM executes the appropriate LLM call based on content type.
-func (p *Predict) callLLM(ctx context.Context, signature core.Signature, inputs map[string]any, finalOptions *core.ModuleOptions, span *core.Span) (*core.LLMResponse, error) {
+func (p *Predict) callLLM(ctx context.Context, llm core.LLM, signature core.Signature, inputs map[string]any, finalOptions *core.ModuleOptions) (*core.LLMResponse, error) {
 	logger := logging.GetLogger()
-	llm, err := p.resolveLLM(ctx)
-	if err != nil {
-		span.WithError(err)
-		return nil, err
-	}
-
-	// Check if inputs contain multimodal content
+	var resp *core.LLMResponse
+	var stream *core.StreamResponse
+	var err error
+	core.RecordLLMCall(ctx, llm)
 	if core.IsMultimodalContent(signature, inputs) {
 		content := core.ConvertInputsToContentBlocks(signature, inputs)
+		if len(p.Demos) > 0 {
+			// Keep examples textual (including media descriptions) before the query media.
+			content = slices.Insert(content, 1, core.NewTextBlock(formatDemos(signature, p.Demos)))
+		}
 		logger.Debug(ctx, "Using multimodal content generation with %d blocks", len(content))
 
-		core.RecordLLMCall(ctx, llm)
-		resp, err := llm.GenerateWithContent(ctx, content, finalOptions.GenerateOptions...)
+		if finalOptions.StreamHandler != nil {
+			stream, err = llm.StreamGenerateWithContent(ctx, content, finalOptions.GenerateOptions...)
+		} else {
+			resp, err = llm.GenerateWithContent(ctx, content, finalOptions.GenerateOptions...)
+		}
 		if err != nil {
-			span.WithError(err)
 			return nil, errors.WithFields(
 				errors.Wrap(err, errors.LLMGenerationFailed, "failed to generate multimodal prediction"),
 				errors.Fields{
@@ -523,99 +403,57 @@ func (p *Predict) callLLM(ctx context.Context, signature core.Signature, inputs 
 					"model":          llm.ModelID(),
 				})
 		}
-		logger.Debug(ctx, "LLM Multimodal Completion: %v", resp.Content)
-		return resp, nil
+	} else {
+		prompt := formatPrompt(signature, p.Demos, inputs)
+		if finalOptions.StreamHandler != nil {
+			stream, err = llm.StreamGenerate(ctx, prompt, finalOptions.GenerateOptions...)
+		} else {
+			resp, err = llm.Generate(ctx, prompt, finalOptions.GenerateOptions...)
+		}
+		if err != nil {
+			return nil, errors.WithFields(
+				errors.Wrap(err, errors.LLMGenerationFailed, "failed to generate prediction"),
+				errors.Fields{"module": "Predict", "prompt": prompt, "model": llm.ModelID()})
+		}
 	}
-
-	// Traditional text-based approach
-	prompt := formatPrompt(signature, p.Demos, inputs)
-	logger.Debug(ctx, "Generated prompt with prompt: %v", prompt)
-
-	core.RecordLLMCall(ctx, llm)
-	resp, err := llm.Generate(ctx, prompt, finalOptions.GenerateOptions...)
-	if err != nil {
-		span.WithError(err)
-		return nil, errors.WithFields(
-			errors.Wrap(err, errors.LLMGenerationFailed, "failed to generate prediction"),
-			errors.Fields{
-				"module": "Predict",
-				"prompt": prompt,
-				"model":  llm.ModelID(),
-			})
+	if stream != nil {
+		return collectPrediction(stream, finalOptions.StreamHandler)
 	}
 	logger.Debug(ctx, "LLM Completion: %v", resp.Content)
 	return resp, nil
 }
 
-// trackTokenUsage updates execution state with token usage from the response.
-func (p *Predict) trackTokenUsage(ctx context.Context, resp *core.LLMResponse) {
-	if resp.Usage == nil {
-		return
-	}
-
-	usage := &core.TokenUsage{
-		PromptTokens:     resp.Usage.PromptTokens,
-		CompletionTokens: resp.Usage.CompletionTokens,
-		TotalTokens:      resp.Usage.TotalTokens,
-	}
-	recordTokenUsage(ctx, usage)
-}
-
-// recordTokenUsage updates execution state with the given token usage.
-func recordTokenUsage(ctx context.Context, usage *core.TokenUsage) {
+func recordTokenUsage(ctx context.Context, usage *core.TokenInfo) {
 	if usage == nil {
 		return
 	}
-
-	logger := logging.GetLogger()
-	core.RecordTokenUsage(ctx, usage)
-	logger.Debug(ctx, "LLM Completion total token usage: %d, %d, %d",
-		usage.TotalTokens, usage.PromptTokens, usage.CompletionTokens)
+	core.RecordTokenUsage(ctx, &core.TokenUsage{
+		PromptTokens:     usage.PromptTokens,
+		CompletionTokens: usage.CompletionTokens,
+		TotalTokens:      usage.TotalTokens,
+	})
 }
 
-// formatResponse formats the LLM response based on the processing mode.
-func (p *Predict) formatResponse(ctx context.Context, content string, signature core.Signature, returnRawForXML bool, span *core.Span) (map[string]any, error) {
-	logger := logging.GetLogger()
-
-	// For XML mode, return raw LLM content for interceptor to parse
-	if returnRawForXML {
-		return map[string]any{
-			"response": content,
-		}, nil
-	}
-
-	// Traditional parsing for non-XML mode
-	cleaned := stripMarkdown(content, signature)
-	logger.Debug(ctx, "Normalized completion: %s", cleaned)
-	outputs := parseCompletion(cleaned, signature)
-	logger.Debug(ctx, "Parsed LLM Completion: %v", outputs)
-	formattedOutputs := p.FormatOutputs(outputs)
-	logger.Debug(ctx, "Formatted LLM Completion: %v", outputs)
-
-	span.WithAnnotation("outputs", formattedOutputs)
-	return formattedOutputs, nil
-}
-
+// Clone gives each candidate its own demo maps. Values inside them are shared.
 func (p *Predict) Clone() core.Module {
-	cloned := &Predict{
-		BaseModule:     *p.BaseModule.Clone().(*core.BaseModule),
-		Demos:          append([]core.Example{}, p.Demos...),
-		defaultOptions: p.defaultOptions.Clone(),
-		enableXMLMode:  p.enableXMLMode,
-		adapter:        p.adapter,
+	cloned := *p
+	cloned.BaseModule = *p.BaseModule.Clone().(*core.BaseModule)
+	cloned.defaultOptions = p.defaultOptions.Clone()
+	cloned.Demos = slices.Clone(p.Demos)
+	for i, demo := range p.Demos {
+		cloned.Demos[i].Inputs = maps.Clone(demo.Inputs)
+		cloned.Demos[i].Outputs = maps.Clone(demo.Outputs)
 	}
 
-	// Deep copy XML config if present
 	if p.xmlConfig != nil {
-		configCopy := *p.xmlConfig
-		cloned.xmlConfig = &configCopy
+		cloned.SetXMLConfig(*p.xmlConfig)
 	}
 	if p.structuredOutputConfig != nil {
 		configCopy := *p.structuredOutputConfig
 		cloned.structuredOutputConfig = &configCopy
 	}
 
-	return cloned
+	return &cloned
 }
 
 // InstructionArtifacts explicitly exposes the subset of Predict state that can
@@ -629,7 +467,7 @@ func (p *Predict) InstructionArtifacts() (core.Signature, []core.Example, error)
 	if p.defaultOptions != nil {
 		return core.Signature{}, nil, fmt.Errorf("default generation options are not representable as instruction artifacts")
 	}
-	if p.enableXMLMode || p.structuredOutputConfig != nil || len(p.GetInterceptors()) > 0 {
+	if p.IsXMLModeEnabled() || p.structuredOutputConfig != nil || p.structuredCoTConfig != nil || len(p.GetInterceptors()) > 0 {
 		return core.Signature{}, nil, fmt.Errorf("output/interceptor behavior is not representable as instruction artifacts")
 	}
 	return p.GetSignature(), p.GetDemos(), nil
@@ -639,127 +477,48 @@ func (p *Predict) GetDemos() []core.Example {
 	return p.Demos
 }
 
-// GetXMLConfig returns the XML configuration if XML mode is enabled.
+// GetXMLConfig returns a snapshot. Apply changes with SetXMLConfig.
 func (p *Predict) GetXMLConfig() *interceptors.XMLConfig {
-	if p.enableXMLMode {
-		return p.xmlConfig
+	if p.xmlConfig == nil {
+		return nil
 	}
-	return nil
+	config := *p.xmlConfig
+	config.CustomTags = maps.Clone(config.CustomTags)
+	return &config
 }
 
-func (p *Predict) processWithStreaming(ctx context.Context, inputs map[string]any,
-	handler core.StreamHandler, opts *core.ModuleOptions) (map[string]any, error) {
-	logger := logging.GetLogger()
-	llm, err := p.resolveLLM(ctx)
-	if err != nil {
-		return nil, err
+func collectPrediction(stream *core.StreamResponse, handler core.StreamHandler) (*core.LLMResponse, error) {
+	if stream.Cancel != nil {
+		defer stream.Cancel()
 	}
-	// Use semantic name if set, otherwise fall back to operation name
-	displayName := p.GetDisplayName()
-	if displayName == p.GetModuleType() {
-		displayName = "PredictStream"
-	}
-
-	metadata := map[string]any{
-		"module_type":   p.GetModuleType(),
-		"module_config": p.GetSignature().String(),
-	}
-	ctx, span := core.StartSpanWithContext(ctx, "PredictStream", displayName, metadata)
-	defer core.EndSpan(ctx)
-
-	// Validate inputs and build prompt (same as regular Process)
-	if err := p.ValidateInputs(inputs); err != nil {
-		span.WithError(err)
-		return nil, errors.WithFields(
-			errors.Wrap(err, errors.ValidationFailed, "input validation failed"),
-			errors.Fields{
-				"module": "Predict",
-				"inputs": inputs,
-			})
-	}
-
-	signature := p.GetSignature()
-	prompt := formatPrompt(signature, p.Demos, inputs)
-
-	// Use StreamGenerate instead of Generate
-	core.RecordLLMCall(ctx, llm)
-	stream, err := llm.StreamGenerate(ctx, prompt, opts.GenerateOptions...)
-	if err != nil {
-		span.WithError(err)
-		return nil, errors.WithFields(
-			errors.Wrap(err, errors.LLMGenerationFailed, "failed to generate prediction"),
-			errors.Fields{
-				"module": "Predict",
-				"prompt": prompt,
-				"model":  llm.ModelID(),
-			})
-	}
-
-	// Collect the full response while streaming chunks
 	var fullContent strings.Builder
 	var tokenUsage core.TokenInfo
-
+	done := false
 	for chunk := range stream.ChunkChannel {
-		logger.Debug(ctx, "Predict received chunk: Done=%v, Error=%v, ContentLen=%d",
-			chunk.Done, chunk.Error != nil, len(chunk.Content))
-		// Update token usage if available
+		if chunk.Error != nil {
+			return nil, chunk.Error
+		}
 		if chunk.Usage != nil {
 			tokenUsage.PromptTokens = chunk.Usage.PromptTokens
 			tokenUsage.CompletionTokens += chunk.Usage.CompletionTokens
 			tokenUsage.TotalTokens = tokenUsage.PromptTokens + tokenUsage.CompletionTokens
 		}
 
-		// Handle errors
-		if chunk.Error != nil {
-			span.WithError(chunk.Error)
-			return nil, chunk.Error
+		fullContent.WriteString(chunk.Content)
+		if err := handler(chunk); err != nil {
+			return nil, err
 		}
-
-		// Check if done
 		if chunk.Done {
-			if err := handler(chunk); err != nil {
-				stream.Cancel()
-				return nil, err
-			}
+			done = true
 			break
 		}
-
-		// Append content to the full response
-		fullContent.WriteString(chunk.Content)
-
-		// Call the handler
-		if err := handler(chunk); err != nil {
-			stream.Cancel() // Cancel the stream
+	}
+	if !done {
+		if err := handler(core.StreamChunk{Done: true}); err != nil {
 			return nil, err
 		}
 	}
-
-	logger.Debug(ctx, "Stream channel closed, ensuring Done signal is sent")
-	if err := handler(core.StreamChunk{Done: true}); err != nil {
-		return nil, err
-	}
-
-	// Process the complete response just like in the normal flow
-	content := fullContent.String()
-	logger.Debug(ctx, "Complete response: %s", content)
-
-	cleaned := stripMarkdown(content, p.GetSignature())
-	outputs := parseCompletion(cleaned, signature)
-	formattedOutputs := p.FormatOutputs(outputs)
-
-	// Include raw response for XML interceptor processing
-	if p.IsXMLModeEnabled() {
-		formattedOutputs["__raw_response"] = content
-	}
-
-	// Update execution state with token usage
-	recordTokenUsage(ctx, &core.TokenUsage{
-		PromptTokens:     tokenUsage.PromptTokens,
-		CompletionTokens: tokenUsage.CompletionTokens,
-		TotalTokens:      tokenUsage.TotalTokens,
-	})
-
-	return formattedOutputs, nil
+	return &core.LLMResponse{Content: fullContent.String(), Usage: &tokenUsage}, nil
 }
 
 func formatPrompt(signature core.Signature, demos []core.Example, inputs map[string]any) string {
@@ -793,17 +552,7 @@ func formatPrompt(signature core.Signature, demos []core.Example, inputs map[str
 		sb.WriteString("\n===== END HISTORY =====\n\n")
 	}
 
-	// Write the demonstrations
-	for _, demo := range demos {
-		sb.WriteString("---\n\n")
-		for _, field := range signature.Inputs {
-			sb.WriteString(fmt.Sprintf("%s: %v\n", field.Name, demo.Inputs[field.Name]))
-		}
-		for _, field := range signature.Outputs {
-			sb.WriteString(fmt.Sprintf("%s: %v\n", field.Name, demo.Outputs[field.Name]))
-		}
-		sb.WriteString("\n")
-	}
+	sb.WriteString(formatDemos(signature, demos))
 
 	// Write the current input
 	sb.WriteString("---\n\n")
@@ -819,6 +568,25 @@ func formatPrompt(signature core.Signature, demos []core.Example, inputs map[str
 		sb.WriteString(fmt.Sprintf("%s: %s\n", field.Name, valueStr))
 	}
 
+	return sb.String()
+}
+
+func formatDemos(signature core.Signature, demos []core.Example) string {
+	var sb strings.Builder
+	for _, demo := range demos {
+		sb.WriteString("---\n\n")
+		for _, field := range signature.Inputs {
+			if value, ok := demo.Inputs[field.Name]; ok && value != nil {
+				fmt.Fprintf(&sb, "%s: %v\n", field.Name, value)
+			}
+		}
+		for _, field := range signature.Outputs {
+			if value, ok := demo.Outputs[field.Name]; ok && value != nil {
+				fmt.Fprintf(&sb, "%s: %v\n", field.Name, value)
+			}
+		}
+		sb.WriteString("\n")
+	}
 	return sb.String()
 }
 
@@ -1062,10 +830,14 @@ func cleanUnstructuredLines(lines []string) string {
 // Note: ValidateInputs and FormatOutputs are inherited from BaseModule.
 // Predict relies on the embedded BaseModule implementation.
 
-func (p *Predict) GetSignature() core.Signature {
-	return p.BaseModule.GetSignature()
+// SetSignature keeps wrapper formatting out of the trainable instruction.
+func (p *Predict) SetSignature(signature core.Signature) {
+	signature.Instruction = strings.TrimPrefix(signature.Instruction, p.legacyInstructionPrefix)
+	p.BaseModule.SetSignature(signature)
 }
 
+// SetDemos replaces the predictor's demonstrations. For ReAct text steps,
+// include thought and action in each example's outputs alongside the task result.
 func (p *Predict) SetDemos(demos []core.Example) {
 	p.Demos = demos
 }
@@ -1137,38 +909,7 @@ func parseJSONResponse(content string, signature core.Signature) string {
 // module API. Type parameters constrain call-site types; conversion errors are
 // reported at runtime.
 func (p *Predict) ProcessTyped[TInput, TOutput any](ctx context.Context, inputs TInput, opts ...core.Option) (TOutput, error) {
-	var zero TOutput
-
-	// Convert typed inputs to legacy format
-	legacyInputs, err := utils.ConvertTypedInputsToLegacy(inputs)
-	if err != nil {
-		return zero, errors.WithFields(
-			errors.Wrap(err, errors.InvalidInput, "failed to convert typed inputs"),
-			errors.Fields{
-				"module": "Predict",
-				"type":   fmt.Sprintf("%T", inputs),
-			})
-	}
-
-	// Call the legacy Process method
-	legacyOutputs, err := p.Process(ctx, legacyInputs, opts...)
-	if err != nil {
-		return zero, err
-	}
-
-	// Convert legacy outputs to typed format
-	typedOutputs, err := utils.ConvertLegacyOutputsToTyped[TOutput](legacyOutputs)
-	if err != nil {
-		return zero, errors.WithFields(
-			errors.Wrap(err, errors.InvalidResponse, "failed to convert legacy outputs"),
-			errors.Fields{
-				"module":  "Predict",
-				"type":    fmt.Sprintf("%T", zero),
-				"outputs": legacyOutputs,
-			})
-	}
-
-	return typedOutputs, nil
+	return core.ProcessTyped[TInput, TOutput](ctx, p, inputs, opts...)
 }
 
 // ProcessTyped converts typed inputs and outputs around the legacy map-based
@@ -1181,38 +922,7 @@ func ProcessTyped[TInput, TOutput any](ctx context.Context, predict *Predict, in
 
 // ProcessTypedWithValidation provides type-safe processing with input and output validation.
 func (p *Predict) ProcessTypedWithValidation[TInput, TOutput any](ctx context.Context, inputs TInput, opts ...core.Option) (TOutput, error) {
-	var zero TOutput
-
-	// Create typed signature for validation (cached for performance)
-	typedSig := core.NewTypedSignatureCached[TInput, TOutput]()
-
-	// Validate inputs
-	if err := typedSig.ValidateInput(inputs); err != nil {
-		return zero, errors.WithFields(
-			errors.Wrap(err, errors.ValidationFailed, "typed input validation failed"),
-			errors.Fields{
-				"module": "Predict",
-				"type":   fmt.Sprintf("%T", inputs),
-			})
-	}
-
-	// Process with type conversion
-	result, err := p.ProcessTyped[TInput, TOutput](ctx, inputs, opts...)
-	if err != nil {
-		return zero, err
-	}
-
-	// Validate outputs
-	if err := typedSig.ValidateOutput(result); err != nil {
-		return zero, errors.WithFields(
-			errors.Wrap(err, errors.ValidationFailed, "typed output validation failed"),
-			errors.Fields{
-				"module": "Predict",
-				"type":   fmt.Sprintf("%T", result),
-			})
-	}
-
-	return result, nil
+	return core.ProcessTypedWithValidation[TInput, TOutput](ctx, p, inputs, opts...)
 }
 
 // ProcessTypedWithValidation provides type-safe processing with input and output validation.
@@ -1224,10 +934,7 @@ func ProcessTypedWithValidation[TInput, TOutput any](ctx context.Context, predic
 // NewTypedPredict creates a new type-safe Predict module from a typed signature.
 // Typed modules use text-based parsing by default since they typically rely on prefixes.
 func NewTypedPredict[TInput, TOutput any]() *Predict {
-	typedSig := core.NewTypedSignatureCached[TInput, TOutput]()
-	legacySig := typedSig.ToLegacySignature()
-
-	predict := NewPredict(legacySig).WithTextOutput() // Typed modules use prefix-based parsing
+	predict := NewPredict(core.SignatureOf[TInput, TOutput]()).WithTextOutput()
 	// Use clearer variable names for type display
 	var i TInput
 	var o TOutput
