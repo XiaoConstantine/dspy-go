@@ -276,15 +276,7 @@ func (exp *HotpotQAReproductionExperiment) runExperiment(apiKey string) error {
 	module := modules.NewChainOfThought(*signature).WithStructuredOutput()
 
 	// Create program
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"reasoner": module},
-		func(bound map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			module := bound["reasoner"]
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return module.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("reasoner", module)
 
 	// Bound metric evaluations, including full validation of accepted children.
 	gepaConfig := optimizers.DefaultGEPAConfig()
@@ -320,7 +312,7 @@ func (exp *HotpotQAReproductionExperiment) runExperiment(apiKey string) error {
 
 	exp.logger.Info(exp.ctx, "🚀 Starting GEPA optimization...")
 	exp.logger.Info(exp.ctx, "   This reproduces the paper's key innovations:")
-	exp.logger.Info(exp.ctx, "   • Pareto-based multi-objective optimization")
+	exp.logger.Info(exp.ctx, "   • Pareto selection by per-example validation score")
 	exp.logger.Info(exp.ctx, "   • LLM-based reflective mutation")
 	exp.logger.Info(exp.ctx, "   • MD5 response caching")
 	exp.logger.Info(exp.ctx, "   • Early stopping with patience")
@@ -415,7 +407,6 @@ func (exp *HotpotQAReproductionExperiment) displayResults(gepa *optimizers.GEPA,
 	exp.logger.Info(exp.ctx, "📄 Paper Comparison:")
 	exp.logger.Info(exp.ctx, "   Paper claims >10%% improvement over baselines")
 	exp.logger.Info(exp.ctx, "   Paper uses 200-300 rollouts with 35x efficiency vs GRPO")
-	exp.logger.Info(exp.ctx, "   Our implementation uses advanced multi-objective optimization")
 	exp.logger.Info(exp.ctx, "")
 
 	// Show best evolved prompt
@@ -426,13 +417,7 @@ func (exp *HotpotQAReproductionExperiment) displayResults(gepa *optimizers.GEPA,
 		exp.logger.Info(exp.ctx, "")
 	}
 
-	// Show Pareto archive - access directly from state
-	exp.logger.Info(exp.ctx, "🎯 Multi-Objective Results (Paper's Key Innovation):")
-	exp.logger.Info(exp.ctx, "   Pareto Archive Size: %d elite solutions", len(state.ParetoArchive))
-	exp.logger.Info(exp.ctx, "   Each solution optimized for different trade-offs:")
-	exp.logger.Info(exp.ctx, "   • Accuracy vs Speed")
-	exp.logger.Info(exp.ctx, "   • Quality vs Efficiency")
-	exp.logger.Info(exp.ctx, "   • Robustness vs Generalization")
+	exp.logger.Info(exp.ctx, "Candidates on the validation frontier: %d", len(state.ValidationCoverage))
 }
 
 // ExperimentProgressReporter implements progress reporting for the experiment.

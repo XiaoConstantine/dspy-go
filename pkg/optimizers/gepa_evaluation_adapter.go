@@ -19,12 +19,10 @@ import (
 	"github.com/sourcegraph/conc/pool"
 )
 
-// gepaEvaluationCase captures one example-level evaluation. Future reflective
-// mutation can reuse these records to construct failure-focused minibatches.
+// gepaEvaluationCase records the result and reflection evidence for one case.
 type gepaEvaluationCase struct {
-	Example          core.Example
-	Outputs          map[string]any
-	Score            float64
+	key string
+	TextResult
 	Err              error
 	Feedback         string
 	FeedbackTarget   string
@@ -32,19 +30,12 @@ type gepaEvaluationCase struct {
 	TraceEvidence    []string
 }
 
-type gepaCachedEvaluationCase struct {
-	Outputs          map[string]any
-	Score            float64
-	Err              error
-	Feedback         string
-	FeedbackTarget   string
-	FeedbackMetadata map[string]any
-	TraceEvidence    []string
+type gepaInput struct {
+	key   string
+	index int
 }
 
-// gepaCandidateEvaluation captures a candidate evaluation against a stable
-// example batch. This is the minimal adapter seam needed for future DSPy-style
-// minibatch selection, reflective dataset construction, and acceptance logic.
+// gepaCandidateEvaluation keeps cases in batch order regardless of completion order.
 type gepaCandidateEvaluation struct {
 	Candidate    *GEPACandidate
 	Cases        []gepaEvaluationCase
@@ -52,62 +43,58 @@ type gepaCandidateEvaluation struct {
 	AverageScore float64
 }
 
+// A bound evaluator scores one candidate at an original dataset index, even
+// when the search shuffles or subsets the batch.
+type gepaEvaluator func(context.Context, int) (TextResult, error)
+
 type gepaEvaluationAdapter struct {
-	baseProgram core.Program
-	batch       []core.Example
-	scorer      core.Scorer
-	// concurrentScoring lets scorer and FeedbackEvaluator calls overlap. It is
-	// false for a legacy core.Metric, which was never required to be safe for
-	// concurrent use.
-	concurrentScoring bool
+	batch []gepaInput
+	bind  func(map[string]string) gepaEvaluator
+	// Legacy metrics and feedback callbacks must not overlap.
+	callbacks *sync.Mutex
 }
 
-func (a *gepaEvaluationAdapter) subset(caseIndexes []int) *gepaEvaluationAdapter {
-	if a == nil {
-		return nil
-	}
-	if len(caseIndexes) == 0 || len(caseIndexes) >= len(a.batch) {
-		return a
-	}
-
-	batch := make([]core.Example, 0, len(caseIndexes))
-	for _, caseIndex := range caseIndexes {
-		if caseIndex < 0 || caseIndex >= len(a.batch) {
-			continue
-		}
-		batch = append(batch, cloneEvaluationExample(a.batch[caseIndex]))
-	}
-	if len(batch) == 0 {
-		return a
-	}
-
-	return &gepaEvaluationAdapter{
-		baseProgram:       a.baseProgram,
-		batch:             batch,
-		scorer:            a.scorer,
-		concurrentScoring: a.concurrentScoring,
-	}
+func (a gepaEvaluationAdapter) withBatch(batch []gepaInput) *gepaEvaluationAdapter {
+	a.batch = batch
+	return &a
 }
 
-func (g *GEPA) newEvaluationAdapter(program core.Program, dataset core.Dataset, metric core.Metric) *gepaEvaluationAdapter {
-	return &gepaEvaluationAdapter{
-		baseProgram: program,
-		batch:       g.materializeEvaluationBatch(dataset),
-		scorer:      core.MetricScorer(metric),
-	}
-}
-
-func (g *GEPA) newEvaluationAdapterForExamples(program core.Program, examples []core.Example, metric core.Metric) *gepaEvaluationAdapter {
-	return newGEPAScorerAdapter(program, examples, core.MetricScorer(metric), false)
-}
+// An unscorable prediction must be retried, but is not a program output error.
+var errUnscored = stderrors.New("GEPA: scorer failed")
 
 func newGEPAScorerAdapter(program core.Program, examples []core.Example, scorer core.Scorer, concurrentScoring bool) *gepaEvaluationAdapter {
-	return &gepaEvaluationAdapter{
-		baseProgram:       program,
-		batch:             cloneEvaluationExamples(examples),
-		scorer:            scorer,
-		concurrentScoring: concurrentScoring,
+	a := &gepaEvaluationAdapter{batch: make([]gepaInput, len(examples))}
+	for i, example := range examples {
+		a.batch[i] = gepaInput{key: exampleCacheKey(example), index: i}
 	}
+	if scorer == nil {
+		return a
+	}
+	if !concurrentScoring {
+		a.callbacks = new(sync.Mutex)
+	}
+	a.bind = func(texts map[string]string) gepaEvaluator {
+		modified := applyComponentTexts(program, texts)
+		return func(ctx context.Context, i int) (TextResult, error) {
+			example := cloneEvaluationExample(examples[i])
+			outputs, err := modified.Execute(ctx, example.Inputs)
+			result := TextResult{Example: example, Outputs: outputs}
+			if err != nil {
+				return result, err
+			}
+			if a.callbacks != nil {
+				a.callbacks.Lock()
+				defer a.callbacks.Unlock()
+			}
+			result.Score, err = scorer.Score(ctx, example, outputs)
+			if err != nil && ctx.Err() == nil {
+				logging.GetLogger().Warn(ctx, "GEPA: scorer failed: %v", err)
+				return result, errUnscored
+			}
+			return result, err
+		}
+	}
+	return a
 }
 
 func newGEPAExampleDataset(examples []core.Example) core.Dataset {
@@ -118,7 +105,7 @@ func newGEPAExampleDataset(examples []core.Example) core.Dataset {
 // The final batch may be smaller: padding it would overweight repeated cases.
 // Deriving the shuffle from the epoch avoids coupling it to proposal RNG calls
 // and lets a checkpoint reconstruct its batch without persisting a cursor.
-func (g *GEPA) evaluationBatchForGeneration(examples []core.Example, generation int) []core.Example {
+func (g *GEPA) evaluationBatchForGeneration(examples []gepaInput, generation int) []gepaInput {
 	if len(examples) == 0 {
 		return nil
 	}
@@ -133,40 +120,10 @@ func (g *GEPA) evaluationBatchForGeneration(examples []core.Example, generation 
 	order := rand.New(rand.NewSource(seed + int64(epoch))).Perm(len(examples))
 	start := (generation % batchesPerEpoch) * size
 	end := start + min(size, len(examples)-start)
-	batch := make([]core.Example, 0, end-start)
+	batch := make([]gepaInput, 0, end-start)
 	for _, index := range order[start:end] {
-		batch = append(batch, cloneEvaluationExample(examples[index]))
+		batch = append(batch, examples[index])
 	}
-	return batch
-}
-
-func (g *GEPA) materializeEvaluationBatch(dataset core.Dataset) []core.Example {
-	if dataset == nil {
-		return nil
-	}
-
-	limit := g.config.EvaluationBatchSize
-	if limit <= 0 {
-		// Preserve legacy GEPA behavior from the pre-adapter evaluation loop:
-		// non-positive batch sizes still consume exactly one example because the
-		// old post-increment break condition fired after the first scored case.
-		limit = 1
-	}
-
-	batch := make([]core.Example, 0, limit)
-	dataset.Reset()
-	for {
-		example, hasNext := dataset.Next()
-		if !hasNext {
-			break
-		}
-
-		batch = append(batch, example)
-		if len(batch) >= limit {
-			break
-		}
-	}
-
 	return batch
 }
 
@@ -175,20 +132,20 @@ func (g *GEPA) evaluateCandidateWithAdapter(ctx context.Context, candidate *GEPA
 		return &gepaCandidateEvaluation{Candidate: candidate}
 	}
 
-	if g != nil && g.state != nil && candidate != nil {
-		g.state.BeginCandidateCaseRecording(candidate.ID)
-	}
-
-	modifiedProgram := g.applyCandidate(adapter.baseProgram, candidate)
 	result := &gepaCandidateEvaluation{
 		Candidate: candidate,
 		Cases:     make([]gepaEvaluationCase, 0, len(adapter.batch)),
 	}
 
-	if len(adapter.batch) == 0 || adapter.scorer == nil {
+	if len(adapter.batch) == 0 || adapter.bind == nil {
 		return result
 	}
 
+	// Share one working copy across this candidate's cases. A fully cached
+	// batch never needs to clone the program.
+	evaluator := sync.OnceValue(func() gepaEvaluator {
+		return adapter.bind(cloneCandidateComponentTexts(candidate))
+	})
 	candidateCtx := context.WithValue(ctx, candidateIDKey, candidate.ID)
 	cases := make([]gepaEvaluationCase, len(adapter.batch))
 	ran := make([]bool, len(adapter.batch))
@@ -197,7 +154,6 @@ func (g *GEPA) evaluateCandidateWithAdapter(ctx context.Context, candidate *GEPA
 	// Program executions of one candidate run concurrently; results keep batch
 	// order, so scores and reflection evidence do not depend on completion order.
 	// Scoring and feedback calls overlap only when the adapter allows it.
-	var scoring sync.Mutex
 	workers := pool.New().WithMaxGoroutines(max(g.config.ConcurrencyLevel, 1))
 	// A batch can hold the same example twice. Run it once and share the
 	// result: concurrent copies would all miss the cache and each spend a
@@ -215,69 +171,46 @@ func (g *GEPA) evaluateCandidateWithAdapter(ctx context.Context, candidate *GEPA
 			if ctx.Err() != nil {
 				return
 			}
-			evalCase := gepaEvaluationCase{Example: example}
-			cacheKey := evaluationCaseCacheKey(candidate, example)
-			if cached := g.state.GetEvaluationCaseCache(cacheKey); cached != nil {
-				evalCase.Outputs = cloneStringAnyMap(cached.Outputs)
-				evalCase.Err = cached.Err
-				evalCase.Score = cached.Score
-				evalCase.Feedback = cached.Feedback
-				evalCase.FeedbackTarget = cached.FeedbackTarget
-				evalCase.FeedbackMetadata = cloneStringAnyMap(cached.FeedbackMetadata)
-				evalCase.TraceEvidence = append([]string(nil), cached.TraceEvidence...)
+			evalCase := gepaEvaluationCase{key: example.key}
+			if cached := g.state.GetEvaluationCaseCache(key); cached != nil {
+				evalCase = *cached
+				if evalCase.Trace != nil && evalCase.Trace.CandidateID != candidate.ID {
+					evalCase.Trace.CandidateID = candidate.ID
+					g.state.AddTrace(evalCase.Trace)
+				}
 			} else {
 				// Capture only traces emitted by this example, including internal
 				// module calls whose inputs differ from the program's outer input.
 				traces := &gepaCaseTraces{}
-				outputs, err := modifiedProgram.Execute(context.WithValue(candidateCtx, caseTracesKey, traces), example.Inputs)
-				evalCase.Outputs = outputs
-				evalCase.Err = err
-				evalCase.TraceEvidence = traces.evidence()
-				if !adapter.concurrentScoring {
-					scoring.Lock()
-				}
-				// Execution failures may be transient; retry them on the next
-				// evaluation rather than permanently penalizing this candidate.
-				cacheable := err == nil
-				if err == nil {
-					var scoreErr error
-					evalCase.Score, scoreErr = adapter.scorer.Score(ctx, example, outputs)
-					switch {
-					case scoreErr == nil:
-						if evalCase.Score < 0 {
-							// Zero is the score of a failed example, so it must
-							// be the lowest: a negative score would rank below
-							// a candidate that could not be scored at all.
-							logging.GetLogger().Warn(ctx, "GEPA: negative score %v counts as zero", evalCase.Score)
-							evalCase.Score = 0
-						}
-					case ctx.Err() != nil:
-						evalCase.Err = scoreErr
-						cacheable = false
-					default:
-						// An unscorable example counts as zero, so it cannot
-						// raise the average the way a dropped case would. It is
-						// not cached: the scorer may succeed on a later attempt.
-						logging.GetLogger().Warn(ctx, "GEPA: scorer failed: %v", scoreErr)
-						evalCase.Score = 0
-						cacheable = false
+				caseCtx := context.WithValue(candidateCtx, caseTracesKey, traces)
+				evalCase.TextResult, evalCase.Err = evaluator()(caseCtx, example.index)
+				cacheable := evalCase.Err == nil
+				if !cacheable {
+					evalCase.Score = 0
+					if evalCase.Err == errUnscored {
+						evalCase.Err = nil
 					}
+				} else if evalCase.Score < 0 {
+					logging.GetLogger().Warn(ctx, "GEPA: negative score %v counts as zero", evalCase.Score)
+					evalCase.Score = 0
+				}
+				if evalCase.Trace != nil {
+					trace := *evalCase.Trace
+					trace.CandidateID = candidate.ID
+					evalCase.Trace = &trace
+					g.state.AddTraceContext(caseCtx, &trace)
+				}
+				evalCase.TraceEvidence = traces.evidence()
+				if adapter.callbacks != nil {
+					adapter.callbacks.Lock()
 				}
 				g.populateEvaluationCaseFeedback(ctx, candidate, &evalCase)
-				if !adapter.concurrentScoring {
-					scoring.Unlock()
+				if adapter.callbacks != nil {
+					adapter.callbacks.Unlock()
 				}
 				spent.Add(1)
 				if cacheable {
-					g.state.UpsertEvaluationCaseCache(cacheKey, &gepaCachedEvaluationCase{
-						Outputs:          outputs,
-						Score:            evalCase.Score,
-						Err:              evalCase.Err,
-						Feedback:         evalCase.Feedback,
-						FeedbackTarget:   evalCase.FeedbackTarget,
-						FeedbackMetadata: evalCase.FeedbackMetadata,
-						TraceEvidence:    evalCase.TraceEvidence,
-					})
+					g.state.UpsertEvaluationCaseCache(key, &evalCase)
 				}
 			}
 			cases[i], ran[i] = evalCase, true
@@ -325,7 +258,7 @@ func (g *GEPA) evaluateCandidateWithAdapter(ctx context.Context, candidate *GEPA
 
 	if g != nil && g.state != nil && candidate != nil {
 		candidate.Fitness = result.AverageScore
-		g.state.FinalizeCandidateCaseFitness(candidate, result.AverageScore)
+		g.state.recordCandidateFitness(candidate)
 	}
 
 	return result
@@ -396,24 +329,25 @@ func (g *GEPA) populateEvaluationCaseFeedback(ctx context.Context, candidate *GE
 	evalCase.FeedbackMetadata = cloneStringAnyMap(feedback.Metadata)
 }
 
-func cloneCachedEvaluationCase(cached *gepaCachedEvaluationCase) *gepaCachedEvaluationCase {
+func cloneCachedEvaluationCase(cached *gepaEvaluationCase) *gepaEvaluationCase {
 	if cached == nil {
 		return nil
 	}
 
-	return &gepaCachedEvaluationCase{
-		Outputs:          cloneStringAnyMap(cached.Outputs),
-		Score:            cached.Score,
-		Err:              cached.Err,
-		Feedback:         cached.Feedback,
-		FeedbackTarget:   cached.FeedbackTarget,
-		FeedbackMetadata: cloneStringAnyMap(cached.FeedbackMetadata),
-		TraceEvidence:    append([]string(nil), cached.TraceEvidence...),
+	clone := *cached
+	if cached.Trace != nil {
+		trace := *cached.Trace
+		clone.Trace = &trace
 	}
+	clone.Example = cloneEvaluationExample(cached.Example)
+	clone.Outputs = cloneStringAnyMap(cached.Outputs)
+	clone.FeedbackMetadata = cloneStringAnyMap(cached.FeedbackMetadata)
+	clone.TraceEvidence = append([]string(nil), cached.TraceEvidence...)
+	return &clone
 }
 
-func evaluationCaseCacheKey(candidate *GEPACandidate, example core.Example) string {
-	return candidateComponentCacheKey(candidate) + "|" + exampleCacheKey(example)
+func evaluationCaseCacheKey(candidate *GEPACandidate, example gepaInput) string {
+	return candidateComponentCacheKey(candidate) + "|" + example.key
 }
 
 func candidateComponentCacheKey(candidate *GEPACandidate) string {
@@ -454,16 +388,7 @@ func cloneGEPACandidateEvaluation(evaluation *gepaCandidateEvaluation) *gepaCand
 	if len(evaluation.Cases) > 0 {
 		cloned.Cases = make([]gepaEvaluationCase, len(evaluation.Cases))
 		for i, evalCase := range evaluation.Cases {
-			cloned.Cases[i] = gepaEvaluationCase{
-				Example:          cloneEvaluationExample(evalCase.Example),
-				Outputs:          cloneStringAnyMap(evalCase.Outputs),
-				Score:            evalCase.Score,
-				Err:              evalCase.Err,
-				Feedback:         evalCase.Feedback,
-				FeedbackTarget:   evalCase.FeedbackTarget,
-				FeedbackMetadata: cloneStringAnyMap(evalCase.FeedbackMetadata),
-				TraceEvidence:    append([]string(nil), evalCase.TraceEvidence...),
-			}
+			cloned.Cases[i] = *cloneCachedEvaluationCase(&evalCase)
 		}
 	}
 
@@ -518,4 +443,18 @@ func formatGEPAFailureFeedback(err error) string {
 		return msg
 	}
 	return "Execution failure: " + strings.TrimSpace(err.Error())
+}
+func evaluationMatchesBatch(evaluation *gepaCandidateEvaluation, candidate *GEPACandidate, adapter *gepaEvaluationAdapter) bool {
+	if evaluation == nil || adapter == nil || len(evaluation.Cases) != len(adapter.batch) {
+		return false
+	}
+	if candidateComponentCacheKey(evaluation.Candidate) != candidateComponentCacheKey(candidate) {
+		return false
+	}
+	for i, example := range adapter.batch {
+		if evaluation.Cases[i].key != example.key {
+			return false
+		}
+	}
+	return true
 }

@@ -139,9 +139,6 @@ func (g *GEPA) hydrateLoadedState() {
 	if g.state.CandidateMetrics == nil {
 		g.state.CandidateMetrics = make(map[string]*CandidateMetrics)
 	}
-	if g.state.MultiObjectiveFitnessMap == nil {
-		g.state.MultiObjectiveFitnessMap = make(map[string]*MultiObjectiveFitness)
-	}
 	if g.state.ValidationFrontier == nil {
 		g.state.ValidationFrontier = make(map[int]*gepaValidationFrontierEntry)
 	}
@@ -151,20 +148,13 @@ func (g *GEPA) hydrateLoadedState() {
 	if g.state.PerformedMerges == nil {
 		g.state.PerformedMerges = make(map[string]bool)
 	}
-	if g.state.ParetoArchive == nil {
-		g.state.ParetoArchive = make([]*GEPACandidate, 0)
-	}
-	if g.state.ArchiveFitnessMap == nil {
-		g.state.ArchiveFitnessMap = make(map[string]*MultiObjectiveFitness)
-	}
 
 	// Transient caches are rebuilt on the next evaluation/validation cycle.
 	// This intentionally drops cached example-level feedback evidence because it
 	// is re-derived from the configured feedback evaluator and execution results.
-	g.state.candidateReflections = make(map[string]*ReflectionResult)
 	g.state.candidateEvaluations = make(map[string]*gepaCandidateEvaluation)
 	g.state.candidateValidationEvals = make(map[string]*gepaCandidateEvaluation)
-	g.state.evaluationCaseCache = make(map[string]*gepaCachedEvaluationCase)
+	g.state.evaluationCaseCache = make(map[string]*gepaEvaluationCase)
 }
 
 func sanitizePersistedGEPAState(state *GEPAState) *GEPAState {
@@ -173,30 +163,25 @@ func sanitizePersistedGEPAState(state *GEPAState) *GEPAState {
 	}
 
 	sanitized := &GEPAState{
-		CurrentGeneration:        state.CurrentGeneration,
-		BestCandidate:            state.BestCandidate,
-		BestFitness:              sanitizePersistedFitness(state.BestFitness),
-		BestValidationCandidate:  state.BestValidationCandidate,
-		BestValidationFitness:    sanitizePersistedFitness(state.BestValidationFitness),
-		PopulationHistory:        state.PopulationHistory,
-		ReflectionHistory:        state.ReflectionHistory,
-		ConvergenceStatus:        state.ConvergenceStatus,
-		StartTime:                state.StartTime,
-		LastImprovement:          state.LastImprovement,
-		LastValidatedGeneration:  state.LastValidatedGeneration,
-		ExecutionTraces:          state.ExecutionTraces,
-		CandidateMetrics:         state.CandidateMetrics,
-		MultiObjectiveFitnessMap: state.MultiObjectiveFitnessMap,
-		ValidationFrontier:       state.ValidationFrontier,
-		ValidationCoverage:       state.ValidationCoverage,
-		MergeInvocations:         state.MergeInvocations,
-		PerformedMerges:          state.PerformedMerges,
-		MetricCalls:              state.MetricCalls,
-		StopReason:               state.StopReason,
-		StopMetadata:             state.StopMetadata,
-		ParetoArchive:            state.ParetoArchive,
-		ArchiveFitnessMap:        state.ArchiveFitnessMap,
-		MaxArchiveSize:           state.MaxArchiveSize,
+		CurrentGeneration:       state.CurrentGeneration,
+		BestCandidate:           state.BestCandidate,
+		BestFitness:             sanitizePersistedFitness(state.BestFitness),
+		BestValidationCandidate: state.BestValidationCandidate,
+		BestValidationFitness:   sanitizePersistedFitness(state.BestValidationFitness),
+		PopulationHistory:       state.PopulationHistory,
+		ReflectionHistory:       state.ReflectionHistory,
+		ConvergenceStatus:       state.ConvergenceStatus,
+		StartTime:               state.StartTime,
+		LastImprovement:         state.LastImprovement,
+		LastValidatedGeneration: state.LastValidatedGeneration,
+		CandidateMetrics:        state.CandidateMetrics,
+		ValidationFrontier:      state.ValidationFrontier,
+		ValidationCoverage:      state.ValidationCoverage,
+		MergeInvocations:        state.MergeInvocations,
+		PerformedMerges:         state.PerformedMerges,
+		MetricCalls:             state.MetricCalls,
+		StopReason:              state.StopReason,
+		StopMetadata:            state.StopMetadata,
 	}
 
 	return sanitized

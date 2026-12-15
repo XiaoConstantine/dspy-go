@@ -32,7 +32,7 @@ type GEPAOptimizeResult struct {
 	OptimizationState        *optimizers.GEPAState
 }
 
-// Optimize runs GEPA against agent artifacts using the mainline whole-program engine.
+// Optimize searches the agent's text and integer artifacts together.
 func (o *GEPAAgentOptimizer) Optimize(ctx context.Context, req GEPAOptimizeRequest) (*GEPAOptimizeResult, error) {
 	if o == nil {
 		return nil, fmt.Errorf("optimize: nil GEPA agent optimizer")
@@ -47,9 +47,6 @@ func (o *GEPAAgentOptimizer) Optimize(ctx context.Context, req GEPAOptimizeReque
 	}
 
 	engineConfig := o.buildEngineConfig(req.SeedArtifacts, len(trainExamples))
-	if len(validationExamples) > 0 {
-		engineConfig.ValidationExamples = o.buildOptimizationExamples(validationExamples)
-	}
 
 	engine, err := optimizers.NewGEPA(engineConfig)
 	if err != nil {
@@ -59,14 +56,35 @@ func (o *GEPAAgentOptimizer) Optimize(ctx context.Context, req GEPAOptimizeReque
 		engine.SetProgressReporter(req.ProgressReporter)
 	}
 
-	allExamples := append(append([]AgentExample(nil), trainExamples...), validationExamples...)
-
-	program, err := o.buildOptimizationProgram(req.SeedArtifacts, allExamples)
+	specs, err := o.buildArtifactProgramSpecs(req.SeedArtifacts)
 	if err != nil {
 		return nil, err
 	}
 
-	optimizedProgram, err := engine.CompileWithScorer(ctx, program, o.buildOptimizationExamples(trainExamples), optimizationScorer())
+	seed := make(map[string]string, len(specs))
+	for _, s := range specs {
+		if _, exists := seed[s.moduleName]; exists {
+			return nil, fmt.Errorf("optimize: duplicate artifact name %q", s.moduleName)
+		}
+		seed[s.moduleName] = s.instruction(req.SeedArtifacts)
+	}
+	_, err = optimizers.SearchTexts(ctx, engine, seed, trainExamples, validationExamples, func(ctx context.Context, texts map[string]string, example AgentExample) (optimizers.TextResult, error) {
+		candidate := &optimizers.GEPACandidate{ComponentTexts: texts}
+		artifacts, err := o.candidateArtifactsWithBase(candidate, req.SeedArtifacts)
+		if err != nil {
+			return optimizers.TextResult{}, err
+		}
+		result := o.evaluateArtifactsOnExample(ctx, artifacts, cloneAgentExample(example))
+		primary, _ := o.config.primaryArtifact(artifacts)
+		candidate.ModuleName = string(primary)
+		trace := buildGEPATrace(candidate, example, result, o.config.PassThreshold)
+		return optimizers.TextResult{
+			Score:   result.Score,
+			Example: core.Example{Inputs: example.Inputs, Outputs: example.Outputs},
+			Outputs: buildProgramOutputs(result),
+			Trace:   &trace,
+		}, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +99,7 @@ func (o *GEPAAgentOptimizer) Optimize(ctx context.Context, req GEPAOptimizeReque
 		}
 	}
 
-	bestArtifacts, err := o.resolveBestArtifacts(bestCandidate, optimizedProgram, req.SeedArtifacts)
+	bestArtifacts, err := o.candidateArtifactsWithBase(bestCandidate, req.SeedArtifacts)
 	if err != nil {
 		return nil, err
 	}
@@ -221,39 +239,6 @@ func (o *GEPAAgentOptimizer) cachedValidationEvaluation(state *optimizers.GEPASt
 		Traces:       traces,
 		AverageScore: cachedEvaluation.AverageScore,
 	}, nil
-}
-
-func (o *GEPAAgentOptimizer) resolveBestArtifacts(bestCandidate *optimizers.GEPACandidate, optimizedProgram core.Program, seed AgentArtifacts) (AgentArtifacts, error) {
-	if bestCandidate != nil {
-		return o.candidateArtifactsWithBase(bestCandidate, seed)
-	}
-
-	if len(optimizedProgram.Modules) == 0 {
-		return AgentArtifacts{}, fmt.Errorf("optimize: no optimized GEPA artifacts available")
-	}
-
-	artifacts := seed.Clone()
-	if artifacts.Text == nil {
-		artifacts.Text = make(map[ArtifactKey]string)
-	}
-	specs, err := o.buildArtifactProgramSpecs(seed)
-	if err != nil {
-		return AgentArtifacts{}, err
-	}
-	for _, spec := range specs {
-		module, exists := optimizedProgram.Modules[spec.moduleName]
-		if !exists {
-			continue
-		}
-		instruction := module.GetSignature().Instruction
-		switch spec.kind {
-		case artifactProgramKindText:
-			artifacts.Text[spec.textKey] = instruction
-		case artifactProgramKindInt:
-			artifacts.Int[spec.intKey] = parseIntArtifactInstruction(spec.intKey, instruction, artifacts.Int[spec.intKey], spec.intPlan)
-		}
-	}
-	return artifacts, nil
 }
 
 func validationAgentExample(validationExamples []AgentExample, idx int, example core.Example) AgentExample {

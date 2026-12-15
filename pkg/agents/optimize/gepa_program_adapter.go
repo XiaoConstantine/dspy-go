@@ -7,15 +7,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	"github.com/XiaoConstantine/dspy-go/pkg/core"
-	"github.com/XiaoConstantine/dspy-go/pkg/optimizers"
 )
 
-const (
-	gepaProgramInputExampleIDKey = "__gepa_agent_example_id"
-	gepaProgramOutputScoreKey    = "score"
-)
+const gepaProgramOutputScoreKey = "score"
 
 var intArtifactInstructionPattern = regexp.MustCompile(`\b\d+\b`)
 
@@ -32,102 +26,6 @@ type artifactProgramSpec struct {
 	textKey    ArtifactKey
 	intKey     string
 	intPlan    *IntMutationConfig
-}
-
-type artifactProgramAdapter struct {
-	optimizer     *GEPAAgentOptimizer
-	baseArtifacts AgentArtifacts
-	specs         []artifactProgramSpec
-	examples      map[string]AgentExample
-}
-
-type gepaArtifactModule struct {
-	core.BaseModule
-}
-
-func newGEPAArtifactModule(name, instruction string) *gepaArtifactModule {
-	return &gepaArtifactModule{
-		Signature: core.Signature{
-			Instruction: instruction,
-			Inputs: []core.InputField{
-				{Name: "artifact_input", Description: "Synthetic GEPA artifact input"},
-			},
-			Outputs: []core.OutputField{
-				{Name: "artifact_output", Description: "Synthetic GEPA artifact output"},
-			},
-		},
-		DisplayName: name,
-		ModuleType:  "GEPAArtifactModule",
-	}
-}
-
-func (m *gepaArtifactModule) Process(context.Context, map[string]any, ...core.Option) (map[string]any, error) {
-	return map[string]any{}, nil
-}
-
-func (m *gepaArtifactModule) Clone() core.Module {
-	return &gepaArtifactModule{
-		Signature:   m.Signature,
-		LLM:         m.LLM,
-		DisplayName: m.DisplayName,
-		ModuleType:  m.ModuleType,
-	}
-}
-
-func (o *GEPAAgentOptimizer) buildOptimizationProgram(seed AgentArtifacts, examples []AgentExample) (core.Program, error) {
-	specs, err := o.buildArtifactProgramSpecs(seed)
-	if err != nil {
-		return core.Program{}, err
-	}
-
-	modules := make(map[string]core.Module, len(specs))
-	for _, spec := range specs {
-		modules[spec.moduleName] = newGEPAArtifactModule(spec.moduleName, spec.instruction(seed))
-	}
-
-	adapter := &artifactProgramAdapter{
-		optimizer:     o,
-		baseArtifacts: seed.Clone(),
-		specs:         specs,
-		examples:      indexAgentExamples(examples),
-	}
-
-	return core.NewProgramWithForwardFactory(modules, adapter.forwardFactory()), nil
-}
-
-func (o *GEPAAgentOptimizer) buildOptimizationExamples(examples []AgentExample) []core.Example {
-	coreExamples := make([]core.Example, 0, len(examples))
-	for idx, example := range examples {
-		exampleID := strings.TrimSpace(example.ID)
-		if exampleID == "" {
-			exampleID = fmt.Sprintf("agent-example-%d", idx)
-		}
-
-		inputs := maps.Clone(example.Inputs)
-		if inputs == nil {
-			inputs = make(map[string]any, 1)
-		}
-		inputs[gepaProgramInputExampleIDKey] = exampleID
-
-		coreExamples = append(coreExamples, core.Example{
-			Inputs:  inputs,
-			Outputs: maps.Clone(example.Outputs),
-		})
-	}
-
-	return coreExamples
-}
-
-// optimizationScorer reads the score the artifact program reports for an
-// example. It keeps no state, so GEPA may call it concurrently.
-func optimizationScorer() core.Scorer {
-	return core.ScorerFunc(func(_ context.Context, _ core.Example, prediction map[string]any) (float64, error) {
-		score, err := metricScoreValue(prediction[gepaProgramOutputScoreKey])
-		if err != nil {
-			return 0, fmt.Errorf("optimize: read agent score: %w", err)
-		}
-		return score, nil
-	})
 }
 
 func (o *GEPAAgentOptimizer) buildArtifactProgramSpecs(seed AgentArtifacts) ([]artifactProgramSpec, error) {
@@ -159,116 +57,6 @@ func (o *GEPAAgentOptimizer) buildArtifactProgramSpecs(seed AgentArtifacts) ([]a
 
 	sort.Slice(specs, func(i, j int) bool { return specs[i].moduleName < specs[j].moduleName })
 	return specs, nil
-}
-
-func (a *artifactProgramAdapter) forwardFactory() core.ForwardFactory {
-	return func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-		return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-			artifacts, err := a.artifactsFromModules(modules)
-			if err != nil {
-				return nil, err
-			}
-
-			example, err := a.lookupExample(inputs)
-			if err != nil {
-				return nil, err
-			}
-
-			result := a.optimizer.evaluateArtifactsOnExample(ctx, artifacts, example)
-			candidate := a.candidateForArtifacts(ctx, artifacts)
-			a.recordEvaluation(ctx, candidate, example, result)
-
-			return buildProgramOutputs(result), nil
-		}
-	}
-}
-
-func (a *artifactProgramAdapter) artifactsFromModules(modules map[string]core.Module) (AgentArtifacts, error) {
-	artifacts := a.baseArtifacts.Clone()
-
-	for _, spec := range a.specs {
-		module, exists := modules[spec.moduleName]
-		if !exists {
-			return AgentArtifacts{}, fmt.Errorf("optimize: GEPA program missing module %q", spec.moduleName)
-		}
-
-		instruction := module.GetSignature().Instruction
-		switch spec.kind {
-		case artifactProgramKindText:
-			artifacts.Text[spec.textKey] = instruction
-		case artifactProgramKindInt:
-			artifacts.Int[spec.intKey] = parseIntArtifactInstruction(spec.intKey, instruction, artifacts.Int[spec.intKey], spec.intPlan)
-		default:
-			return AgentArtifacts{}, fmt.Errorf("optimize: unsupported artifact module kind %d", spec.kind)
-		}
-	}
-
-	return artifacts, nil
-}
-
-func (a *artifactProgramAdapter) lookupExample(inputs map[string]any) (AgentExample, error) {
-	if inputs == nil {
-		return AgentExample{}, fmt.Errorf("optimize: missing GEPA program inputs")
-	}
-
-	exampleID, _ := inputs[gepaProgramInputExampleIDKey].(string)
-	if strings.TrimSpace(exampleID) == "" {
-		return AgentExample{}, fmt.Errorf("optimize: missing GEPA agent example id in program inputs")
-	}
-
-	example, exists := a.examples[exampleID]
-	if !exists {
-		return AgentExample{}, fmt.Errorf("optimize: unknown GEPA agent example id %q", exampleID)
-	}
-	return cloneAgentExample(example), nil
-}
-
-func (a *artifactProgramAdapter) candidateForArtifacts(ctx context.Context, artifacts AgentArtifacts) *optimizers.GEPACandidate {
-	componentTexts := make(map[string]string, len(a.specs))
-	for _, spec := range a.specs {
-		componentTexts[spec.moduleName] = spec.instruction(artifacts)
-	}
-
-	primary, err := a.optimizer.config.primaryArtifact(artifacts)
-	if err != nil {
-		primary = a.optimizer.config.PrimaryArtifact
-	}
-
-	metadata := map[string]any{
-		gepaMetadataArtifactsKey:       serializeArtifacts(artifacts),
-		gepaMetadataArtifactKeysKey:    serializeArtifactKeys(a.optimizer.config.resolveArtifactKeys(artifacts)),
-		gepaMetadataIntArtifactKeysKey: sortedIntArtifactKeys(a.optimizer.config.normalizedIntMutationPlans()),
-		gepaMetadataPrimaryArtifactKey: string(primary),
-	}
-	if targetIDs := a.optimizer.optimizationTargetIDs(artifacts); len(targetIDs) > 0 {
-		metadata[gepaMetadataOptimizationTargetsKey] = maps.Clone(targetIDs)
-		if primaryTargetID := optimizationTargetIDForModule(string(primary), targetIDs); primaryTargetID != "" {
-			metadata[gepaMetadataOptimizationTargetKey] = primaryTargetID
-		}
-	}
-
-	return &optimizers.GEPACandidate{
-		ID:             optimizers.CurrentCandidateID(ctx),
-		ModuleName:     string(primary),
-		Instruction:    artifacts.Text[primary],
-		ComponentTexts: componentTexts,
-		Metadata:       metadata,
-	}
-}
-
-func (a *artifactProgramAdapter) recordEvaluation(ctx context.Context, candidate *optimizers.GEPACandidate, example AgentExample, result *EvalResult) {
-	if candidate == nil || result == nil {
-		return
-	}
-
-	state := optimizers.GetGEPAState(ctx)
-	if state == nil {
-		return
-	}
-
-	trace := buildGEPATrace(candidate, example, result, a.optimizer.config.PassThreshold)
-	state.AddTraceContext(ctx, &trace)
-	state.RecordCandidateCaseObservation(candidate.ID, optimizersCandidateCaseObservation(result, a.optimizer.config.PassThreshold))
 }
 
 func (o *GEPAAgentOptimizer) evaluateArtifactsOnExample(ctx context.Context, artifacts AgentArtifacts, example AgentExample) *EvalResult {
@@ -415,19 +203,6 @@ func sortedIntArtifactKeys(plans map[string]IntMutationConfig) []string {
 	return keys
 }
 
-func indexAgentExamples(examples []AgentExample) map[string]AgentExample {
-	indexed := make(map[string]AgentExample, len(examples))
-	for idx, example := range examples {
-		exampleID := strings.TrimSpace(example.ID)
-		if exampleID == "" {
-			exampleID = fmt.Sprintf("agent-example-%d", idx)
-		}
-		example.ID = exampleID
-		indexed[exampleID] = cloneAgentExample(example)
-	}
-	return indexed
-}
-
 func cloneAgentExample(example AgentExample) AgentExample {
 	return AgentExample{
 		ID:       example.ID,
@@ -435,33 +210,6 @@ func cloneAgentExample(example AgentExample) AgentExample {
 		Outputs:  maps.Clone(example.Outputs),
 		Metadata: maps.Clone(example.Metadata),
 	}
-}
-
-func optimizersCandidateCaseObservation(result *EvalResult, passThreshold float64) optimizers.CandidateCaseObservation {
-	observation := optimizers.CandidateCaseObservation{
-		ToolCalls: -1,
-	}
-	if result == nil {
-		observation.RobustnessFailure = true
-		return observation
-	}
-
-	observation.Score = result.Score
-	observation.Passed = result.Score >= passThreshold
-	if result.SideInfo == nil {
-		observation.RobustnessFailure = true
-		return observation
-	}
-
-	observation.LatencyMS = result.SideInfo.LatencyMS
-	observation.TotalTokens = tokenCount(result.SideInfo.Tokens)
-	observation.ToolCalls = toolCallCount(result.SideInfo)
-	if diagnostics := result.SideInfo.Diagnostics; diagnostics != nil {
-		if diagnostics["evaluation_error"] != nil || diagnostics["execution_error"] != nil || diagnostics["comparison_error"] != nil {
-			observation.RobustnessFailure = true
-		}
-	}
-	return observation
 }
 
 func diagnosticString(diagnostics map[string]any, keys ...string) string {

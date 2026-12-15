@@ -206,12 +206,3 @@ func cloneForOptimization(program core.Program, scope mutationScope) (core.Progr
 	}
 	return clone, nil
 }
-
-// requireRebindableProgram rejects a program whose clones would still run the
-// original modules, because an optimizer's changes to them would never execute.
-func requireRebindableProgram(program core.Program) error {
-	if len(program.Modules) > 0 && program.Forward != nil && !program.HasForwardFactory() {
-		return errors.New("program was built with core.NewProgram: its forward function keeps calling the original modules, so optimized instructions and demonstrations would have no effect; build it with core.NewProgramWithForwardFactory")
-	}
-	return nil
-}

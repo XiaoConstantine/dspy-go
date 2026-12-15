@@ -51,7 +51,7 @@ go run main.go -api-key YOUR_KEY -verbose
 - `-generations`: Safety cap including seed validation (default: 8)
 - `-verbose`: Enable detailed logging of the evolutionary process
 
-The example keeps the default 1000 metric-call budget. Progress output reports the best metric score, metric-call count, and retained archive; scores and runtime depend on the model and examples.
+The example keeps the default 1000 metric-call budget. Progress output reports the best metric score, metric-call count, and number of candidates on the validation frontier; scores and runtime depend on the model and examples.
 
 ## Datasets Supported
 
@@ -94,7 +94,7 @@ The unused `PopulationSize`, `ReflectionFreq`, `ValidationFrequency`, `Crossover
 | **Approach** | Reflective prompt evolution | TPE search | Introspective learning | Example selection |
 | **Objectives** | Per-example user metric | Single objective | Self-analysis | Few-shot quality |
 | **Reflection** | LLM-based critique | None | Self-introspection | None |
-| **Diversity** | Retained parents + validation archive | Limited | Batch-based | Example-based |
+| **Diversity** | Retained parents + validation frontier | Limited | Batch-based | Example-based |
 | **Complexity** | High (comprehensive) | Medium | Medium-High | Low |
 | **Quality** | Highest | High | High | Medium |
 
@@ -111,7 +111,7 @@ The unused `PopulationSize`, `ReflectionFreq`, `ValidationFrequency`, `Crossover
 2. **Monitor Progress**: Use `-verbose` flag to understand the evolutionary process
 3. **Dataset Quality**: Higher quality training examples lead to better optimization
 4. **Patience**: GEPA's comprehensive approach takes time but delivers superior results
-5. **Archive Analysis**: Examine which validation examples each candidate solves
+5. **Validation coverage**: Check how many examples each candidate wins with `state.ValidationCoverage`
 
 ## Paper Reference
 

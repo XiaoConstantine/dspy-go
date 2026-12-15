@@ -11,6 +11,7 @@ import (
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/datasets"
 	"github.com/XiaoConstantine/dspy-go/pkg/modules"
+	"github.com/XiaoConstantine/dspy-go/pkg/tools"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,7 +26,59 @@ func (m *gepaLoopLLM) Generate(_ context.Context, prompt string, _ ...core.Gener
 	return m.generate(prompt)
 }
 
-func TestGEPACompileRetainsParentsAndValidatesOnlyAcceptedChildren(t *testing.T) {
+func TestSearchTextsReusesEvidenceWithoutMergingEqualExamples(t *testing.T) {
+	llm := &gepaLoopLLM{generate: func(prompt string) (*core.LLMResponse, error) {
+		require.Contains(t, prompt, "Cases Evaluated: 2")
+		require.Contains(t, prompt, "Trace: module=guide")
+		require.Equal(t, 2, strings.Count(prompt, "failed_test=missing citation"))
+		return &core.LLMResponse{Content: "better guide"}, nil
+	}}
+	config := DefaultGEPAConfig()
+	config.GenerationLLM, config.ReflectionLLM = llm, llm
+	config.MaxGenerations, config.EvaluationBatchSize = 2, 2
+	g, err := NewGEPA(config)
+	require.NoError(t, err)
+	var calls atomic.Int32
+	evaluate := func(_ context.Context, texts map[string]string, example int) (TextResult, error) {
+		calls.Add(1)
+		return TextResult{
+			Score:   map[string]float64{"seed guide": 0.25, "better guide": 0.75}[texts["guide"]],
+			Example: core.Example{Inputs: map[string]any{"case": example}},
+			Trace: &ExecutionTrace{ModuleName: "guide", ContextData: map[string]any{
+				"failed_tests": []any{"missing citation", "missing citation", nil},
+			}},
+		}, nil
+	}
+	seed := map[string]string{"guide": "seed guide"}
+	_, err = SearchTexts(t.Context(), g, seed, nil, nil, evaluate)
+	require.ErrorContains(t, err, "training dataset")
+	winner, err := SearchTexts(t.Context(), g, seed, []int{7, 7}, nil, evaluate)
+	require.NoError(t, err)
+	require.Equal(t, "better guide", winner["guide"])
+	require.Len(t, g.state.ReflectionHistory, 1)
+	require.Equal(t, []string{"better guide"}, g.state.ReflectionHistory[0].Suggestions)
+	require.EqualValues(t, 4, calls.Load(), "two positions per candidate, no extra calls for validation")
+}
+
+func TestValidateRetainedCandidateReusesScoresAndKeepsBest(t *testing.T) {
+	g := &GEPA{config: DefaultGEPAConfig(), state: NewGEPAState()}
+	var calls int
+	adapter := newGEPAScorerAdapter(newCountingCandidateEvaluationProgram("seed", &calls), []core.Example{
+		{Outputs: map[string]any{"output": "winner"}},
+	}, core.MetricScorer(exactOutputMetric), false)
+	winner := &GEPACandidate{ID: "a", ModuleName: "alpha", Instruction: "winner"}
+	other := &GEPACandidate{ID: "b", ModuleName: "alpha", Instruction: "other"}
+	g.state.PopulationHistory = []*Population{{Candidates: []*GEPACandidate{winner, other}}}
+	for _, candidate := range []*GEPACandidate{winner, winner, other} {
+		require.True(t, g.validateRetainedCandidate(t.Context(), candidate, adapter))
+	}
+	require.Equal(t, 2, calls)
+	require.Equal(t, 1, g.state.ValidationCoverage[winner.ID])
+	require.Equal(t, winner.ID, g.state.BestValidationCandidate.ID)
+	require.Equal(t, 1.0, g.state.BestValidationFitness)
+}
+
+func TestSearchTextsRetainsParentsAndValidatesOnlyAcceptedChildren(t *testing.T) {
 	var proposals int
 	llm := &gepaLoopLLM{generate: func(prompt string) (*core.LLMResponse, error) {
 		require.Contains(t, prompt, "EXAMPLE-LEVEL EVIDENCE:")
@@ -41,8 +94,10 @@ func TestGEPACompileRetainsParentsAndValidatesOnlyAcceptedChildren(t *testing.T)
 	config := DefaultGEPAConfig()
 	config.GenerationLLM, config.ReflectionLLM = llm, llm
 	config.MaxGenerations, config.EvaluationBatchSize, config.RandomSeed = 6, 2, 1
+	config.ConcurrencyLevel = 1
+	var validation []core.Example
 	for i := range 3 {
-		config.ValidationExamples = append(config.ValidationExamples, core.Example{
+		validation = append(validation, core.Example{
 			Inputs: map[string]any{"case": fmt.Sprintf("validation-only-%d", i)}, Outputs: map[string]any{"validation": true},
 		})
 	}
@@ -61,23 +116,19 @@ func TestGEPACompileRetainsParentsAndValidatesOnlyAcceptedChildren(t *testing.T)
 	}
 	optimizer, err := NewGEPA(config)
 	require.NoError(t, err)
-	base := core.NewProgramWithForwardFactory(map[string]core.Module{"alpha": newStaticCandidateTestModule("seed instruction")},
-		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				outputs := map[string]any{"output": modules["alpha"].GetSignature().Instruction}
-				if state := GetGEPAState(ctx); state != nil {
-					state.AddTraceContext(ctx, &ExecutionTrace{
-						CandidateID: CurrentCandidateID(ctx), ModuleName: "alpha",
-						Inputs: map[string]any{"inner": inputs["case"]}, Outputs: outputs,
-					})
-				}
-				return outputs, nil
-			}
-		})
-	optimized, err := optimizer.Compile(context.Background(), base, datasets.NewSimpleDataset(train), metric)
+	base := map[string]string{"alpha": "seed instruction"}
+	optimized, err := SearchTexts(t.Context(), optimizer, base, train, validation, func(_ context.Context, texts map[string]string, ex core.Example) (TextResult, error) {
+		outputs := map[string]any{"output": texts["alpha"]}
+		delete(texts, "alpha") // The callback owns its copy.
+		return TextResult{
+			Example: ex, Outputs: outputs,
+			Score: metric(ex.Outputs, outputs),
+			Trace: &ExecutionTrace{ModuleName: "alpha", Inputs: map[string]any{"inner": ex.Inputs["case"]}, Outputs: outputs},
+		}, nil
+	})
 	require.NoError(t, err)
-	require.Equal(t, "improved instruction", optimized.Modules["alpha"].GetSignature().Instruction)
-	require.Equal(t, "seed instruction", base.Modules["alpha"].GetSignature().Instruction)
+	require.Equal(t, "improved instruction", optimized["alpha"])
+	require.Equal(t, "seed instruction", base["alpha"])
 	require.Equal(t, 5, proposals, "one proposal call per attempted iteration, no initialization, critique, or failure fallback")
 	require.Equal(t, map[string]int{"seed instruction": 3, "overfit instruction": 3, "improved instruction": 3}, validationCalls)
 	population := optimizer.CurrentPopulation()
@@ -350,6 +401,82 @@ func TestGEPACompileStartsFreshWithoutCheckpoint(t *testing.T) {
 	require.Equal(t, 1, optimizer.GetOptimizationState().MetricCallCount())
 }
 
+type sharedRoles struct{ *modules.Predict }
+
+func (r *sharedRoles) GetSubModules() []core.Module { return []core.Module{r.Predict, r.Predict} }
+func (r *sharedRoles) Clone() core.Module           { return &sharedRoles{r.Predict.Clone().(*modules.Predict)} }
+
+func TestGEPAOneTargetPerSharedPredictor(t *testing.T) {
+	llm := &gepaLoopLLM{generate: func(string) (*core.LLMResponse, error) {
+		return &core.LLMResponse{Content: "better"}, nil
+	}}
+	config := DefaultGEPAConfig()
+	config.GenerationLLM, config.ReflectionLLM = llm, llm
+	config.MaxGenerations = 2
+	g, err := NewGEPA(config)
+	require.NoError(t, err)
+	p := newStaticCandidateTestModule("seed")
+	p.SetInterceptors([]core.ModuleInterceptor{func(_ context.Context, _ map[string]any, info *core.ModuleInfo, _ core.ModuleHandler, _ ...core.Option) (map[string]any, error) {
+		return map[string]any{"output": info.Signature.Instruction}, nil
+	}})
+	program := core.NewProgramFromModule("role", &sharedRoles{p})
+	examples := []core.Example{{Inputs: map[string]any{"input": "test"}, Outputs: map[string]any{"output": "better"}}}
+	winner, err := g.Compile(t.Context(), program, newGEPAExampleDataset(examples), exactOutputMetric)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"role": "better"}, g.GetOptimizationState().BestValidationCandidate.ComponentTexts)
+	require.Equal(t, "better", winner.Modules["role"].GetSignature().Instruction)
+	require.Equal(t, "seed", p.GetSignature().Instruction)
+}
+
+func TestGEPANestedComponentIdentity(t *testing.T) {
+	stage := func(instruction string) *modules.Predict {
+		p := modules.NewPredict(core.Signature{Instruction: instruction}).WithName("same")
+		p.SetInterceptors([]core.ModuleInterceptor{func(_ context.Context, _ map[string]any, info *core.ModuleInfo, _ core.ModuleHandler, _ ...core.Option) (map[string]any, error) {
+			return map[string]any{"name": info.ModuleName, "answer": info.Signature.Instruction}, nil
+		}})
+		return p
+	}
+	program := core.NewProgramFromModule("route", core.NewModuleChain(stage("first"), stage("second")))
+	program.AddModule("route[1]", stage("independent"))
+	gepa := &GEPA{state: NewGEPAState()}
+	tracked := program.Clone()
+	gepa.installInterceptors(tracked)
+	modified := applyComponentTexts(tracked, map[string]string{"route[2]": "tuned"})
+	output, err := modified.Execute(gepa.withGEPAState(t.Context()), nil)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"name": "same", "answer": "tuned"}, output)
+	require.Equal(t, map[string]string{"route": "first", "route[1]": "independent", "route[2]": "tuned"}, componentTextsFromProgram(modified))
+	var names []string
+	for _, trace := range gepa.state.GetTracesForCandidate("unknown") {
+		names = append(names, trace.ModuleName)
+	}
+	require.ElementsMatch(t, []string{"route", "route[2]"}, names)
+}
+
+func TestGEPAReActTracesKeepEachStep(t *testing.T) {
+	agent := modules.NewReAct(core.Signature{}, tools.NewInMemoryToolRegistry(), 2)
+	var reply map[string]any
+	agent.Predict.SetInterceptors([]core.ModuleInterceptor{func(_ context.Context, in map[string]any, _ *core.ModuleInfo, _ core.ModuleHandler, _ ...core.Option) (map[string]any, error) {
+		tool := "unknown"
+		if in["conversation_context"] != "" {
+			tool = "Finish"
+		}
+		reply = map[string]any{"thought": "ok", "action": "<action><tool_name>" + tool + "</tool_name></action>", "answer": "yes"}
+		return reply, nil
+	}})
+	program := core.NewProgramFromModule("agent", agent)
+	gepa := &GEPA{state: NewGEPAState()}
+	gepa.installInterceptors(program)
+	_, err := program.Execute(gepa.withGEPAState(t.Context()), nil)
+	require.NoError(t, err)
+	reply["answer"] = "changed after execution"
+	traces := gepa.state.GetTracesForCandidate("unknown")
+	require.Len(t, traces, 2)
+	require.Equal(t, "", traces[0].Inputs["conversation_context"])
+	require.Contains(t, traces[1].Inputs["conversation_context"], "Iteration 1")
+	require.Equal(t, "yes", traces[1].Outputs["answer"])
+}
+
 func TestGEPACompilePreservesUserInterceptors(t *testing.T) {
 	predict := modules.NewPredict(core.NewSignature(nil, []core.OutputField{{Field: core.NewField("answer")}}).WithInstruction("seed instruction")).WithTextOutput()
 	predict.DisplayName = "alpha"
@@ -369,11 +496,7 @@ func TestGEPACompilePreservesUserInterceptors(t *testing.T) {
 			return map[string]any{"answer": info.Signature.Instruction}, nil
 		},
 	})
-	program := core.NewProgramWithForwardFactory(map[string]core.Module{"alpha": predict}, func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-		return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-			return modules["alpha"].(core.InterceptableModule).ProcessWithInterceptors(ctx, inputs, nil)
-		}
-	})
+	program := core.NewProgramFromModule("alpha", predict)
 	var reflectionPrompt string
 	llm := &gepaLoopLLM{generate: func(prompt string) (*core.LLMResponse, error) {
 		reflectionPrompt = prompt

@@ -147,6 +147,83 @@ func TestOfflineOptimizerShapes(t *testing.T) {
 	}
 }
 
+// The same route -> write task must remain learnable when neither predictor
+// is a top-level module. Keep the original chain to detect edits to the seed.
+func TestOfflineOptimizerNestedChain(t *testing.T) {
+	logger := logging.GetLogger()
+	logging.SetLogger(logging.NewLogger(logging.Config{Severity: logging.ERROR}))
+	t.Cleanup(func() { logging.SetLogger(logger) })
+	for _, tc := range offlineCases() {
+		if tc.name == "TPE" { // The test adapter chooses the target itself.
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			for seed := int64(1); seed <= 8; seed++ {
+				model := offlineShapeModels(t, "pipeline", false, tc.name == "BootstrapFewShot")
+				pipeline := offlineShapeProgram(model)
+				chain := core.NewModuleChain(core.NewModuleChain(pipeline.Modules["route"]), pipeline.Modules["write"])
+				compiler := tc.new(seed).(core.ScorerCompiler)
+				base := core.NewProgramFromModule("pipeline", chain)
+				optimized, err := compiler.CompileWithScorer(t.Context(), base, offlineExamples(seed, 0), core.MetricScorer(offlineMetric))
+				require.NoError(t, err)
+				for _, ex := range offlineExamples(seed+1000, 10000) {
+					original, err := chain.Process(t.Context(), ex.Inputs)
+					require.NoError(t, err)
+					require.Equal(t, 0.25, offlineMetric(ex.Outputs, original))
+					got, err := optimized.Execute(t.Context(), ex.Inputs)
+					require.NoError(t, err)
+					require.Equal(t, ex.Outputs["completion"], got["completion"], "seed %d", seed)
+				}
+				require.Empty(t, model.unexpected)
+			}
+		})
+	}
+}
+
+// This composite exposes its children but only sets its own LLM.
+type offlineComposite struct {
+	*core.ModuleChain
+	shallow bool
+}
+
+func (c *offlineComposite) SetLLM(llm core.LLM) { c.BaseModule.SetLLM(llm) }
+
+func (c *offlineComposite) Clone() core.Module {
+	if c.shallow {
+		return &offlineComposite{core.NewModuleChain(c.Modules...), true}
+	}
+	return &offlineComposite{c.ModuleChain.Clone().(*core.ModuleChain), false}
+}
+
+func TestOfflineCompositePredictors(t *testing.T) {
+	for _, tc := range offlineCases() {
+		if tc.name == "TPE" {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			model := offlineShapeModels(t, "pipeline", false, tc.name == "BootstrapFewShot")
+			pipeline := offlineShapeProgram(model)
+			chain := core.NewModuleChain(pipeline.Modules["route"], pipeline.Modules["write"])
+			compile := func(shallow bool) (core.Program, error) {
+				base := core.NewProgramFromModule("pipeline", &offlineComposite{chain, shallow})
+				return tc.new(1).(core.ScorerCompiler).CompileWithScorer(t.Context(), base, offlineExamples(1, 0), core.MetricScorer(offlineMetric))
+			}
+			_, err := compile(true)
+			require.ErrorContains(t, err, "shares module *modules.Predict")
+
+			compiled, err := compile(false)
+			require.NoError(t, err)
+			heldout := offlineExamples(1001, 10000)
+			score, _, err := offlineScore(t.Context(), compiled, heldout, offlineMetric)
+			require.NoError(t, err)
+			require.Equal(t, 1.0, score)
+			original, _, err := offlineScore(t.Context(), pipeline, heldout, offlineMetric)
+			require.NoError(t, err)
+			require.Equal(t, 0.25, original)
+		})
+	}
+}
+
 func TestOfflineOptimizerRequiresForwardFactory(t *testing.T) {
 	logger := logging.GetLogger()
 	logging.SetLogger(logging.NewLogger(logging.Config{Severity: logging.ERROR}))

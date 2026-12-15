@@ -15,6 +15,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGEPAAgentOptimizerValidationIdentity(t *testing.T) {
+	setupAgentGEPAMockLLM(t)
+	opt := NewGEPAAgentOptimizer(newMockOptimizableAgent(), agentEvaluatorFunc(func(_ context.Context, _ OptimizableAgent, ex AgentExample) (*EvalResult, error) {
+		score := 1.0
+		if ex.Metadata["split"] == "validation" {
+			score = 0.125
+		}
+		return &EvalResult{Score: score, SideInfo: &SideInfo{}}, nil
+	}), GEPAAdapterConfig{MaxGenerations: 1, EvalConcurrency: 1, PrimaryArtifact: ArtifactSkillPack})
+	req := GEPAOptimizeRequest{
+		SeedArtifacts:      AgentArtifacts{Text: map[ArtifactKey]string{ArtifactSkillPack: "seed"}},
+		TrainingExamples:   []AgentExample{{Metadata: map[string]any{"split": "training"}}},
+		ValidationExamples: []AgentExample{{Metadata: map[string]any{"split": "validation"}}},
+	}
+	result, err := opt.Optimize(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, 0.125, result.BestValidationEvaluation.AverageScore)
+	req.TrainingExamples[0].ID, req.ValidationExamples[0].ID = "same", "same"
+	result, err = opt.Optimize(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, 0.125, result.BestValidationEvaluation.AverageScore)
+}
+
 func TestGEPAAgentOptimizer_Optimize_UsesMainlineGEPACompile(t *testing.T) {
 	setupAgentGEPAMockLLM(t)
 
@@ -400,11 +423,11 @@ func TestGEPAAgentOptimizer_EvaluateBestCandidateOnValidation_UsesStateBestValid
 			ArtifactSkillPack: "Use the repository debugging guide.",
 		},
 	}
-	archiveCandidate, err := optimizer.SeedCandidate(seed)
+	trainingCandidate, err := optimizer.SeedCandidate(seed)
 	require.NoError(t, err)
-	archiveCandidate.ID = "archive"
+	trainingCandidate.ID = "training-best"
 
-	historyCandidate := optimizers.CloneCandidate(archiveCandidate)
+	historyCandidate := optimizers.CloneCandidate(trainingCandidate)
 	historyCandidate.ID = "history-best"
 	historyCandidate.Instruction = "Carefully analyze before acting."
 	historyCandidate.ComponentTexts = map[string]string{
@@ -412,17 +435,16 @@ func TestGEPAAgentOptimizer_EvaluateBestCandidateOnValidation_UsesStateBestValid
 	}
 
 	state := optimizers.NewGEPAState()
-	state.BestCandidate = archiveCandidate
+	state.BestCandidate = trainingCandidate
 	state.BestValidationCandidate = historyCandidate
-	state.ParetoArchive = []*optimizers.GEPACandidate{archiveCandidate}
 	state.PopulationHistory = []*optimizers.Population{
 		{
 			Generation: 1,
 			Candidates: []*optimizers.GEPACandidate{
-				archiveCandidate,
+				trainingCandidate,
 				historyCandidate,
 			},
-			BestCandidate: archiveCandidate,
+			BestCandidate: trainingCandidate,
 		},
 	}
 
@@ -463,9 +485,6 @@ func TestGEPAStateBestCandidateForApplication_FallsBackToBestTrainingCandidate(t
 
 func TestGEPAStateBestCandidateForApplication_ReturnsNilWithoutBestCandidate(t *testing.T) {
 	state := optimizers.NewGEPAState()
-	state.ParetoArchive = []*optimizers.GEPACandidate{
-		{ID: "archive-only", Fitness: 0.9},
-	}
 
 	best, fitness, usingValidation := state.BestCandidateForApplication()
 	assert.Nil(t, best)
@@ -473,7 +492,7 @@ func TestGEPAStateBestCandidateForApplication_ReturnsNilWithoutBestCandidate(t *
 	assert.False(t, usingValidation)
 }
 
-func TestGEPAAgentOptimizer_Optimize_StoresAggregateCandidateFitnessForSyntheticProgram(t *testing.T) {
+func TestGEPAAgentOptimizer_Optimize_AveragesCandidateScores(t *testing.T) {
 	setupAgentGEPAMockLLM(t)
 
 	optimizer := NewGEPAAgentOptimizer(
@@ -519,14 +538,10 @@ func TestGEPAAgentOptimizer_Optimize_StoresAggregateCandidateFitnessForSynthetic
 
 	metrics := result.OptimizationState.CandidateMetrics[result.BestCandidate.ID]
 	require.NotNil(t, metrics)
-	fitness, ok := metrics.Metadata["multi_objective_fitness"].(*optimizers.MultiObjectiveFitness)
-	require.True(t, ok)
-	require.NotNil(t, fitness)
-
 	assert.InDelta(t, 0.5, result.BestCandidate.Fitness, 0.000001)
 	assert.InDelta(t, 0.5, metrics.AverageFitness, 0.000001)
-	assert.InDelta(t, 0.5, fitness.OutputQuality, 0.000001)
-	assert.InDelta(t, 0.5, fitness.SuccessRate, 0.000001)
+	assert.Equal(t, 2, metrics.TotalEvaluations)
+	assert.Equal(t, 1, metrics.SuccessCount)
 }
 
 func setupAgentGEPAMockLLM(t *testing.T) {
@@ -671,15 +686,4 @@ func TestGEPAAgentOptimizer_Optimize_CallsFeedbackEvaluatorConcurrently(t *testi
 		mu.Unlock()
 		assert.Equal(t, tc.overlap, got > 1, "EvalConcurrency %d: peak %d", tc.concurrency, got)
 	}
-}
-
-func TestOptimizationScorerReportsUnreadableScore(t *testing.T) {
-	score, err := optimizationScorer().Score(context.Background(), core.Example{}, map[string]any{gepaProgramOutputScoreKey: 0.75})
-	require.NoError(t, err)
-	assert.Equal(t, 0.75, score)
-
-	_, err = optimizationScorer().Score(context.Background(), core.Example{}, map[string]any{gepaProgramOutputScoreKey: "high"})
-	require.Error(t, err)
-	_, err = optimizationScorer().Score(context.Background(), core.Example{}, nil)
-	require.Error(t, err)
 }

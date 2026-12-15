@@ -17,42 +17,6 @@ import (
 
 const gepaFixtureOutputEnv = "GEPA_FIXTURE_OUTPUT"
 
-type compatFixtureModule struct {
-	signature core.Signature
-}
-
-func newCompatFixtureModule(instruction string) *compatFixtureModule {
-	return &compatFixtureModule{
-		signature: core.Signature{
-			Instruction: instruction,
-			Inputs: []core.InputField{
-				{Name: "input", Description: "Fixture input"},
-			},
-			Outputs: []core.OutputField{
-				{Name: "output", Description: "Fixture output"},
-			},
-		},
-	}
-}
-
-func (m *compatFixtureModule) Process(context.Context, map[string]any, ...core.Option) (map[string]any, error) {
-	return map[string]any{"output": m.signature.Instruction}, nil
-}
-
-func (m *compatFixtureModule) GetSignature() core.Signature { return m.signature }
-
-func (m *compatFixtureModule) SetSignature(signature core.Signature) { m.signature = signature }
-
-func (m *compatFixtureModule) SetLLM(core.LLM) {}
-
-func (m *compatFixtureModule) Clone() core.Module {
-	return &compatFixtureModule{signature: m.signature}
-}
-
-func (m *compatFixtureModule) GetDisplayName() string { return "CompatFixtureModule" }
-
-func (m *compatFixtureModule) GetModuleType() string { return "fixture" }
-
 type compatFixtureLLM struct{}
 
 func (f *compatFixtureLLM) Generate(_ context.Context, prompt string, _ ...core.GenerateOption) (*core.LLMResponse, error) {
@@ -432,8 +396,8 @@ type compatFixtureReport struct {
 
 func newCompatFixtureProgram(classifierInstruction, generatorInstruction string) core.Program {
 	return core.NewProgramWithForwardFactory(map[string]core.Module{
-		"classifier": newCompatFixtureModule(classifierInstruction),
-		"generator":  newCompatFixtureModule(generatorInstruction),
+		"classifier": newStaticCandidateTestModule(classifierInstruction),
+		"generator":  newStaticCandidateTestModule(generatorInstruction),
 	}, func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 		return func(context.Context, map[string]any) (map[string]any, error) {
 			classifierInstruction := modules["classifier"].GetSignature().Instruction
@@ -449,7 +413,7 @@ func newCompatFixtureProgram(classifierInstruction, generatorInstruction string)
 
 func newCompatFeedbackFixtureProgram(classifierInstruction string) core.Program {
 	return core.NewProgramWithForwardFactory(map[string]core.Module{
-		"classifier": newCompatFixtureModule(classifierInstruction),
+		"classifier": newStaticCandidateTestModule(classifierInstruction),
 	}, func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 		return func(context.Context, map[string]any) (map[string]any, error) {
 			return map[string]any{
@@ -461,7 +425,7 @@ func newCompatFeedbackFixtureProgram(classifierInstruction string) core.Program 
 
 func newCompatFormatFixtureProgram(classifierInstruction string) core.Program {
 	return core.NewProgramWithForwardFactory(map[string]core.Module{
-		"classifier": newCompatFixtureModule(classifierInstruction),
+		"classifier": newStaticCandidateTestModule(classifierInstruction),
 	}, func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 		return func(context.Context, map[string]any) (map[string]any, error) {
 			instruction := modules["classifier"].GetSignature().Instruction
@@ -749,14 +713,21 @@ func newCompatMergeFixtureProgram(classifierInstruction, generatorInstruction st
 	})
 }
 
+func TestGEPAIterationMergesComplementaryParents(t *testing.T) {
+	result := runCompatMergeScenario(t, t.Context())
+	if !result.MergedCandidatePresent || len(result.MergedCandidateUpdatedComponents) != 2 {
+		t.Fatalf("expected both improvements in the merged candidate: %+v", result)
+	}
+}
+
 func runCompatMergeScenario(t *testing.T, ctx context.Context) compatMergeResult {
 	t.Helper()
 
-	generationLLM := &countingLLM{}
+	reflectionLLM := &countingLLM{}
 	gepa := &GEPA{
 		config:        DefaultGEPAConfig(),
 		state:         NewGEPAState(),
-		generationLLM: generationLLM,
+		reflectionLLM: reflectionLLM,
 		rng:           rand.New(rand.NewSource(9)),
 	}
 
@@ -802,22 +773,21 @@ func runCompatMergeScenario(t *testing.T, ctx context.Context) compatMergeResult
 		"partner": 2,
 	})
 
-	dataset := newCountingDataset([]core.Example{
+	adapter := newGEPAScorerAdapter(newCompatMergeFixtureProgram("classifier base", "generator base"), []core.Example{
 		{Outputs: map[string]any{"output": "classifier improved|generator improved"}},
-	})
-	adapter := gepa.newEvaluationAdapter(
-		newCompatMergeFixtureProgram("classifier base", "generator base"),
-		dataset,
-		exactOutputMetric,
-	)
-	gepa.setLatestEvaluationAdapter(adapter)
+	}, core.MetricScorer(exactOutputMetric), false)
 
-	proposed, _ := gepa.proposeNextGenerationCandidate(ctx, current, source, 2)
-	if proposed == nil {
-		t.Fatalf("expected merge proposal")
+	gepa.state.CurrentGeneration = 2
+	if !gepa.runCandidateIteration(ctx, adapter, adapter) || len(gepa.CurrentPopulation().Candidates) != 3 {
+		t.Fatal("expected to retain both parents and append the accepted merge")
 	}
-	if generationLLM.generateCalls != 0 {
-		t.Fatalf("expected merge path to avoid generation LLM, got %d calls", generationLLM.generateCalls)
+	proposed := gepa.CurrentPopulation().Candidates[2]
+	if reflectionLLM.generateCalls != 0 {
+		t.Fatalf("expected merge path to avoid reflection LLM, got %d calls", reflectionLLM.generateCalls)
+	}
+	key, _ := proposed.Metadata["merge_attempt_key"].(string)
+	if !gepa.state.HasRecordedMerge(key) || gepa.state.RecordMergeInvocation(key, 2) || gepa.state.MergeBudgetAvailable(1) {
+		t.Fatal("the merge must consume one invocation and cannot be repeated")
 	}
 
 	parentLabels := make([]string, 0, len(proposed.ParentIDs))

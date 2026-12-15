@@ -195,15 +195,7 @@ func (exp *Figure2ReproductionExperiment) runFigure2Reproduction(apiKey string) 
 	signature := createMultiHopRetrievalSignature()
 	module := modules.NewChainOfThought(*signature).WithStructuredOutput()
 
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"retriever": module},
-		func(bound map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			module := bound["retriever"]
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return module.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("retriever", module)
 
 	// Load multi-hop retrieval examples
 	examples := createMultiHopRetrievalData()
@@ -212,7 +204,6 @@ func (exp *Figure2ReproductionExperiment) runFigure2Reproduction(apiKey string) 
 	// Propose once per iteration, with a metric budget and an iteration safety cap.
 	config := optimizers.DefaultGEPAConfig()
 	config.MaxGenerations = 30
-	config.ReflectionDepth = 5
 	config.TournamentSize = 4
 	config.ConvergenceThreshold = 0.001
 	config.StagnationLimit = 8

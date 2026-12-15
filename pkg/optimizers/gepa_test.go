@@ -96,48 +96,12 @@ func mockMetric(expected, actual map[string]any) float64 {
 	return 0.0
 }
 
-type staticCandidateTestModule struct {
-	signature core.Signature
-}
-
-func newStaticCandidateTestModule(instruction string) *staticCandidateTestModule {
-	return &staticCandidateTestModule{
-		signature: core.Signature{
-			Instruction: instruction,
-			Inputs: []core.InputField{
-				{Name: "input", Description: "Test input"},
-			},
-			Outputs: []core.OutputField{
-				{Name: "output", Description: "Test output"},
-			},
-		},
-	}
-}
-
-func (m *staticCandidateTestModule) Process(context.Context, map[string]any, ...core.Option) (map[string]any, error) {
-	return map[string]any{"output": "ok"}, nil
-}
-
-func (m *staticCandidateTestModule) GetSignature() core.Signature {
-	return m.signature
-}
-
-func (m *staticCandidateTestModule) SetSignature(signature core.Signature) {
-	m.signature = signature
-}
-
-func (m *staticCandidateTestModule) SetLLM(core.LLM) {}
-
-func (m *staticCandidateTestModule) Clone() core.Module {
-	return &staticCandidateTestModule{signature: m.signature}
-}
-
-func (m *staticCandidateTestModule) GetDisplayName() string {
-	return "StaticCandidateTestModule"
-}
-
-func (m *staticCandidateTestModule) GetModuleType() string {
-	return "test"
+func newStaticCandidateTestModule(instruction string) *modules.Predict {
+	p := modules.NewPredict(core.NewSignature([]core.InputField{{Name: "input"}}, []core.OutputField{{Name: "output"}}).WithInstruction(instruction)).WithTextOutput()
+	p.SetLLM(&gepaLoopLLM{generate: func(string) (*core.LLMResponse, error) {
+		return &core.LLMResponse{Content: "output: ok"}, nil
+	}})
+	return p
 }
 
 type countingDataset struct {
@@ -418,13 +382,7 @@ func TestGEPASelectionUsesPerExampleMetric(t *testing.T) {
 				}
 				counts := make(map[string]int)
 				for step := 0; step < 300; step++ {
-					require.NoError(t, gepa.EvolveCurrentPopulation(context.Background()))
-					population := gepa.CurrentPopulation()
-					for _, candidate := range population.Candidates {
-						if candidate.Generation == population.Generation {
-							counts[candidate.Instruction]++
-						}
-					}
+					counts[gepa.selectCandidateForUpdate(gepa.CurrentPopulation()).Instruction]++
 				}
 				if validation {
 					assert.Equal(t, map[string]int{"elegant metaphor": 300}, counts, "holdout coverage takes precedence over training coverage")
@@ -547,32 +505,6 @@ func TestGEPACompileStagnationCountsProposals(t *testing.T) {
 	}
 }
 
-func TestGEPAStateParetoArchiveUsesValidMetricCases(t *testing.T) {
-	state := NewGEPAState()
-	state.SetCandidateEvaluations(map[string]*gepaCandidateEvaluation{
-		"compromise": {AverageScore: -2, Cases: []gepaEvaluationCase{{Score: -2}, {Score: -2}, {Score: -2}}},
-		"first":      {AverageScore: -5.0 / 3, Cases: []gepaEvaluationCase{{Score: -1}, {Score: -1}, {Score: -3}}},
-		"last":       {AverageScore: -7.0 / 3, Cases: []gepaEvaluationCase{{Score: -3}, {Score: -3}, {Score: -1}}},
-		"invalid":    {AverageScore: 0, Cases: []gepaEvaluationCase{{Err: assert.AnError}, {Score: math.NaN()}, {Score: math.Inf(1)}}},
-	})
-	candidates := []*GEPACandidate{{ID: "compromise"}, {ID: "first"}, {ID: "last"}, {ID: "invalid"}}
-	// A failed example's default zero and legacy objective vectors must not beat
-	// legitimate negative metric scores. Repeated updates must not duplicate IDs.
-	legacy := map[string]*MultiObjectiveFitness{"invalid": {SuccessRate: 1, OutputQuality: 1, WeightedScore: 1}}
-	state.UpdateParetoArchive(candidates, legacy)
-	state.UpdateParetoArchive(candidates, legacy)
-	archive := state.GetParetoArchive()
-	require.Len(t, archive, 2)
-	assert.Equal(t, "first", archive[0].ID)
-	assert.Equal(t, "last", archive[1].ID)
-
-	state.MaxArchiveSize = 1
-	state.UpdateParetoArchive(candidates, legacy)
-	archive = state.GetParetoArchive()
-	require.Len(t, archive, 1)
-	assert.Equal(t, "first", archive[0].ID, "the archive cap prioritizes greater example coverage")
-}
-
 func TestNewGEPA(t *testing.T) {
 	// Set up mock LLM
 	mockLLM := &testutil.MockLLM{}
@@ -590,7 +522,6 @@ func TestNewGEPA(t *testing.T) {
 
 	assert.Equal(t, config.MaxGenerations, gepa.config.MaxGenerations)
 	assert.NotNil(t, gepa.state)
-	assert.NotNil(t, gepa.generationLLM)
 }
 
 func TestNewGEPA_UsesConfiguredLLMOverrides(t *testing.T) {
@@ -609,7 +540,6 @@ func TestNewGEPA_UsesConfiguredLLMOverrides(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, gepa)
 
-	assert.Same(t, generationLLM, gepa.generationLLM)
 	assert.Same(t, reflectionLLM, gepa.reflectionLLM)
 }
 
@@ -661,8 +591,19 @@ func TestSaveAndLoadRunStateRoundTrip(t *testing.T) {
 		Generation: 2,
 		Candidates: []*GEPACandidate{candidate},
 	}}
+	program := newMetricFrontierPredictProgram("first specialist")
+	gepa.installInterceptors(program)
+	ctx := context.WithValue(gepa.withGEPAState(t.Context()), candidateIDKey, candidate.ID)
+	_, err := program.Execute(ctx, nil)
+	require.NoError(t, err)
 
 	require.NoError(t, gepa.saveRunState())
+	require.Len(t, gepa.state.GetTracesForCandidate(candidate.ID), 2)
+	checkpoint, err := os.ReadFile(gepa.runStatePath())
+	require.NoError(t, err)
+	for _, field := range []string{"execution_traces", "reflection_data", "execution_times"} {
+		assert.NotContains(t, string(checkpoint), field)
+	}
 
 	resumed := &GEPA{
 		config: &GEPAConfig{RunDir: runDir},
@@ -673,6 +614,10 @@ func TestSaveAndLoadRunStateRoundTrip(t *testing.T) {
 	assert.True(t, loaded)
 	assert.Equal(t, 2, resumed.state.CurrentGeneration)
 	assert.Equal(t, 7, resumed.state.MetricCalls)
+	assert.Empty(t, resumed.state.GetTracesForCandidate(candidate.ID))
+	assert.Equal(t, 2, resumed.state.CandidateMetrics[candidate.ID].SuccessCount)
+	resumed.state.AddTrace(&ExecutionTrace{CandidateID: candidate.ID, ModuleName: "alpha"})
+	assert.Equal(t, 3, resumed.state.CandidateMetrics[candidate.ID].TotalEvaluations)
 	assert.Equal(t, 1, resumed.state.LastValidatedGeneration)
 	require.NotNil(t, resumed.state.BestCandidate)
 	assert.Equal(t, "candidate-a", resumed.state.BestCandidate.ID)
@@ -797,21 +742,7 @@ func TestPopulationManagement(t *testing.T) {
 	gepa, err := NewGEPA(config)
 	require.NoError(t, err)
 
-	// Create test module with proper mock setup
-	mockModule := testutil.NewMockModule("Process the input and provide output.")
-
-	// Setup the Clone method to return a new mock module
-	mockModule.On("Clone").Return(testutil.NewMockModule("Process the input and provide output."))
-
-	// Create test program
-	program := core.Program{
-		Modules: map[string]core.Module{
-			"test_module": mockModule,
-		},
-	}
-
-	// Test population initialization
-	err = gepa.initializePopulation(context.Background(), program)
+	err = gepa.initializePopulation(context.Background(), map[string]string{"test_module": "Process the input and provide output."})
 	require.NoError(t, err)
 
 	population := gepa.getCurrentPopulation()
@@ -830,9 +761,7 @@ func TestPopulationManagement(t *testing.T) {
 	}
 }
 
-func TestApplyCandidateAppliesWholeProgramComponentTexts(t *testing.T) {
-	gepa := &GEPA{state: NewGEPAState()}
-
+func TestApplyComponentTextsUpdatesWholeProgram(t *testing.T) {
 	program := core.Program{
 		Modules: map[string]core.Module{
 			"alpha": newStaticCandidateTestModule("alpha base"),
@@ -850,31 +779,9 @@ func TestApplyCandidateAppliesWholeProgramComponentTexts(t *testing.T) {
 		},
 	}
 
-	modified := gepa.applyCandidate(program, candidate)
+	modified := applyComponentTexts(program, cloneCandidateComponentTexts(candidate))
 	assert.Equal(t, "alpha tuned", modified.Modules["alpha"].GetSignature().Instruction)
 	assert.Equal(t, "beta tuned", modified.Modules["beta"].GetSignature().Instruction)
-}
-
-func TestNewEvaluationAdapterSnapshotsBatchOnce(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-	}
-	gepa.config.EvaluationBatchSize = 2
-
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": "one"}},
-		{Outputs: map[string]any{"output": "two"}},
-		{Outputs: map[string]any{"output": "three"}},
-	})
-
-	adapter := gepa.newEvaluationAdapter(newCandidateEvaluationTestProgram("alpha base"), dataset, exactOutputMetric)
-	require.NotNil(t, adapter)
-	assert.Len(t, adapter.batch, 2)
-
-	resetCalls, nextCalls := dataset.counts()
-	assert.Equal(t, 1, resetCalls)
-	assert.Equal(t, 2, nextCalls)
 }
 
 func TestEvaluateCandidateWithAdapterCapturesExampleResults(t *testing.T) {
@@ -882,13 +789,12 @@ func TestEvaluateCandidateWithAdapterCapturesExampleResults(t *testing.T) {
 		config: DefaultGEPAConfig(),
 		state:  NewGEPAState(),
 	}
-	gepa.config.EvaluationBatchSize = 2
 
-	dataset := newCountingDataset([]core.Example{
+	examples := []core.Example{
 		{Outputs: map[string]any{"output": "alpha tuned"}},
 		{Outputs: map[string]any{"output": "alpha tuned"}},
-	})
-	adapter := gepa.newEvaluationAdapter(newCandidateEvaluationTestProgram("alpha base"), dataset, exactOutputMetric)
+	}
+	adapter := newGEPAScorerAdapter(newCandidateEvaluationTestProgram("alpha base"), examples, core.MetricScorer(exactOutputMetric), false)
 
 	candidate := &GEPACandidate{
 		ID:          "alpha-candidate",
@@ -914,7 +820,6 @@ func TestEvaluateCandidateWithAdapterCapturesMetricFeedback(t *testing.T) {
 		config: DefaultGEPAConfig(),
 		state:  NewGEPAState(),
 	}
-	gepa.config.EvaluationBatchSize = 1
 	gepa.config.FeedbackEvaluator = GEPAFeedbackEvaluatorFunc(func(_ context.Context, expected, actual map[string]any, info *GEPAFeedbackContext) *GEPAFeedback {
 		return &GEPAFeedback{
 			Feedback:        fmt.Sprintf("expected %v but got %v", expected["output"], actual["output"]),
@@ -925,10 +830,10 @@ func TestEvaluateCandidateWithAdapterCapturesMetricFeedback(t *testing.T) {
 		}
 	})
 
-	dataset := newCountingDataset([]core.Example{
+	examples := []core.Example{
 		{Outputs: map[string]any{"output": "alpha expected"}},
-	})
-	adapter := gepa.newEvaluationAdapter(newCandidateEvaluationTestProgram("alpha base"), dataset, exactOutputMetric)
+	}
+	adapter := newGEPAScorerAdapter(newCandidateEvaluationTestProgram("alpha base"), examples, core.MetricScorer(exactOutputMetric), false)
 
 	candidate := &GEPACandidate{
 		ID:          "alpha-feedback-candidate",
@@ -942,6 +847,10 @@ func TestEvaluateCandidateWithAdapterCapturesMetricFeedback(t *testing.T) {
 	assert.Equal(t, "expected alpha expected but got alpha tuned", evaluation.Cases[0].Feedback)
 	assert.Equal(t, "alpha", evaluation.Cases[0].FeedbackTarget)
 	assert.Equal(t, "test", evaluation.Cases[0].FeedbackMetadata["source"])
+	_, successes, ok := strings.Cut(gepa.buildReflectionMutationPrompt(candidate, evaluation), "Representative Successes:")
+	require.True(t, ok)
+	assert.Contains(t, successes, "Feedback Target: alpha")
+	assert.Contains(t, successes, "Feedback: expected alpha expected but got alpha tuned")
 }
 
 func TestEvaluateCandidateWithAdapterAddsFormatFailureFeedback(t *testing.T) {
@@ -949,16 +858,15 @@ func TestEvaluateCandidateWithAdapterAddsFormatFailureFeedback(t *testing.T) {
 		config: DefaultGEPAConfig(),
 		state:  NewGEPAState(),
 	}
-	gepa.config.EvaluationBatchSize = 1
 	gepa.config.AddFormatFailureAsFeedback = true
 
-	dataset := newCountingDataset([]core.Example{
+	examples := []core.Example{
 		{Outputs: map[string]any{"output": "alpha tuned"}},
-	})
-	adapter := gepa.newEvaluationAdapter(
+	}
+	adapter := newGEPAScorerAdapter(
 		newErrorCandidateEvaluationProgram("alpha base", nil, fmt.Errorf("parse failed: invalid json")),
-		dataset,
-		exactOutputMetric,
+		examples,
+		core.MetricScorer(exactOutputMetric), false,
 	)
 
 	candidate := &GEPACandidate{
@@ -973,6 +881,12 @@ func TestEvaluateCandidateWithAdapterAddsFormatFailureFeedback(t *testing.T) {
 	assert.Error(t, evaluation.Cases[0].Err)
 	assert.Contains(t, evaluation.Cases[0].Feedback, "Execution failure: parse failed: invalid json")
 	assert.Equal(t, "alpha", evaluation.Cases[0].FeedbackTarget)
+	prompt := gepa.buildReflectionMutationPrompt(candidate, evaluation)
+	assert.Contains(t, prompt, "Error Cases: 1")
+	assert.Contains(t, prompt, "Error: parse failed: invalid json")
+	assert.Contains(t, prompt, "Feedback Target: alpha")
+	assert.Contains(t, prompt, "Feedback: Execution failure: parse failed: invalid json")
+	assert.NotContains(t, prompt, "Representative Successes:")
 }
 
 func TestEvaluateCandidateWithAdapterCachesEquivalentCandidateContent(t *testing.T) {
@@ -980,7 +894,6 @@ func TestEvaluateCandidateWithAdapterCachesEquivalentCandidateContent(t *testing
 		config: DefaultGEPAConfig(),
 		state:  NewGEPAState(),
 	}
-	gepa.config.EvaluationBatchSize = 2
 	gepa.config.FeedbackEvaluator = GEPAFeedbackEvaluatorFunc(func(_ context.Context, expected, actual map[string]any, _ *GEPAFeedbackContext) *GEPAFeedback {
 		return &GEPAFeedback{
 			Feedback: fmt.Sprintf("expected %v but got %v", expected["output"], actual["output"]),
@@ -989,7 +902,7 @@ func TestEvaluateCandidateWithAdapterCachesEquivalentCandidateContent(t *testing
 
 	executions := 0
 	program := newCountingCandidateEvaluationProgram("alpha base", &executions)
-	dataset := newCountingDataset([]core.Example{
+	examples := []core.Example{
 		{
 			Inputs:  map[string]any{"input": "one"},
 			Outputs: map[string]any{"output": "alpha tuned"},
@@ -998,8 +911,8 @@ func TestEvaluateCandidateWithAdapterCachesEquivalentCandidateContent(t *testing
 			Inputs:  map[string]any{"input": "two"},
 			Outputs: map[string]any{"output": "alpha tuned"},
 		},
-	})
-	adapter := gepa.newEvaluationAdapter(program, dataset, exactOutputMetric)
+	}
+	adapter := newGEPAScorerAdapter(program, examples, core.MetricScorer(exactOutputMetric), false)
 
 	first := &GEPACandidate{
 		ID:          "candidate-a",
@@ -1029,11 +942,10 @@ func TestEvaluateCandidateWithAdapterReusesCachedCasesAcrossSubsetAdapters(t *te
 		config: DefaultGEPAConfig(),
 		state:  NewGEPAState(),
 	}
-	gepa.config.EvaluationBatchSize = 2
 
 	executions := 0
 	program := newCountingCandidateEvaluationProgram("alpha base", &executions)
-	dataset := newCountingDataset([]core.Example{
+	examples := []core.Example{
 		{
 			Inputs:  map[string]any{"input": "one"},
 			Outputs: map[string]any{"output": "alpha tuned"},
@@ -1042,8 +954,8 @@ func TestEvaluateCandidateWithAdapterReusesCachedCasesAcrossSubsetAdapters(t *te
 			Inputs:  map[string]any{"input": "two"},
 			Outputs: map[string]any{"output": "alpha tuned"},
 		},
-	})
-	adapter := gepa.newEvaluationAdapter(program, dataset, exactOutputMetric)
+	}
+	adapter := newGEPAScorerAdapter(program, examples, core.MetricScorer(exactOutputMetric), false)
 
 	candidate := &GEPACandidate{
 		ID:          "candidate-a",
@@ -1055,7 +967,7 @@ func TestEvaluateCandidateWithAdapterReusesCachedCasesAcrossSubsetAdapters(t *te
 	require.NotNil(t, fullEvaluation)
 	assert.Equal(t, 2, executions)
 
-	subsetEvaluation := gepa.evaluateCandidateWithAdapter(context.Background(), candidate, adapter.subset([]int{1}))
+	subsetEvaluation := gepa.evaluateCandidateWithAdapter(context.Background(), candidate, adapter.withBatch(adapter.batch[1:]))
 	require.NotNil(t, subsetEvaluation)
 	assert.Equal(t, 2, executions)
 	require.Len(t, subsetEvaluation.Cases, 1)
@@ -1067,11 +979,10 @@ func TestEvaluateCandidateWithAdapterCountsOnlyUncachedMetricCalls(t *testing.T)
 		config: DefaultGEPAConfig(),
 		state:  NewGEPAState(),
 	}
-	gepa.config.EvaluationBatchSize = 2
 
 	executions := 0
 	program := newCountingCandidateEvaluationProgram("alpha base", &executions)
-	dataset := newCountingDataset([]core.Example{
+	examples := []core.Example{
 		{
 			Inputs:  map[string]any{"input": "one"},
 			Outputs: map[string]any{"output": "alpha tuned"},
@@ -1080,8 +991,8 @@ func TestEvaluateCandidateWithAdapterCountsOnlyUncachedMetricCalls(t *testing.T)
 			Inputs:  map[string]any{"input": "two"},
 			Outputs: map[string]any{"output": "alpha tuned"},
 		},
-	})
-	adapter := gepa.newEvaluationAdapter(program, dataset, exactOutputMetric)
+	}
+	adapter := newGEPAScorerAdapter(program, examples, core.MetricScorer(exactOutputMetric), false)
 
 	first := &GEPACandidate{
 		ID:          "candidate-a",
@@ -1150,6 +1061,34 @@ func TestSelectComponentsForUpdateRoundRobinCyclesModules(t *testing.T) {
 	second := gepa.selectComponentsForUpdate(candidate)
 	require.Equal(t, []string{"beta"}, second.modules)
 	assert.Equal(t, 0, second.nextCursor)
+}
+
+func TestRandomComponentSelection(t *testing.T) {
+	g := &GEPA{config: DefaultGEPAConfig(), rng: rand.New(rand.NewSource(42))}
+	g.config.ComponentSelection = componentSelectionRandom
+	candidate := &GEPACandidate{ModuleName: "alpha", Instruction: "first"}
+	require.Equal(t, []string{"alpha"}, g.selectComponentsForUpdate(candidate).modules)
+	candidate.ComponentTexts = map[string]string{"beta": "second"}
+	candidate.Metadata = map[string]any{gepaComponentSelectionCursorMetadataKey: 1}
+	seen := map[string]bool{}
+	for range 16 {
+		plan := g.selectComponentsForUpdate(candidate)
+		require.Len(t, plan.modules, 1)
+		require.Equal(t, 1, plan.nextCursor)
+		seen[plan.modules[0]] = true
+	}
+	require.Equal(t, map[string]bool{"alpha": true, "beta": true}, seen)
+}
+
+func TestMergeBudgetBoundaries(t *testing.T) {
+	state := NewGEPAState()
+	require.True(t, state.RecordMergeInvocation("first", 1))
+	require.False(t, state.MergeBudgetAvailable(1))
+	require.False(t, state.RecordMergeInvocation("next", 1))
+	require.True(t, state.MergeBudgetAvailable(0))
+	require.True(t, state.RecordMergeInvocation("next", 0))
+	require.False(t, state.RecordMergeInvocation("next", 0))
+	require.Equal(t, 2, state.MergeInvocations)
 }
 
 func TestSelectComponentsForUpdateAllReturnsAllModules(t *testing.T) {
@@ -1404,12 +1343,11 @@ func TestEvaluateCandidateWithAdapterUsesWholeProgramComponentTexts(t *testing.T
 		config: DefaultGEPAConfig(),
 		state:  NewGEPAState(),
 	}
-	gepa.config.EvaluationBatchSize = 1
 
-	dataset := newCountingDataset([]core.Example{
+	examples := []core.Example{
 		{Outputs: map[string]any{"output": "alpha tuned|beta tuned"}},
-	})
-	adapter := gepa.newEvaluationAdapter(newTwoModuleCandidateEvaluationTestProgram("alpha base", "beta base"), dataset, exactOutputMetric)
+	}
+	adapter := newGEPAScorerAdapter(newTwoModuleCandidateEvaluationTestProgram("alpha base", "beta base"), examples, core.MetricScorer(exactOutputMetric), false)
 
 	candidate := &GEPACandidate{
 		ID:          "whole-program-candidate",
@@ -1427,200 +1365,6 @@ func TestEvaluateCandidateWithAdapterUsesWholeProgramComponentTexts(t *testing.T
 	assert.Equal(t, 1.0, evaluation.AverageScore)
 	require.Len(t, evaluation.Cases, 1)
 	assert.Equal(t, "alpha tuned|beta tuned", evaluation.Cases[0].Outputs["output"])
-}
-
-func TestEvaluateValidationPopulationTracksBestValidationCandidate(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-		rng:    rand.New(rand.NewSource(1)),
-	}
-	gepa.config.ConcurrencyLevel = 1
-
-	population := &Population{
-		Generation: 0,
-		Candidates: []*GEPACandidate{
-			{
-				ID:          "candidate-a",
-				ModuleName:  "alpha",
-				Instruction: "alpha a",
-				ComponentTexts: map[string]string{
-					"alpha": "alpha a",
-				},
-				Fitness: 0.5,
-			},
-			{
-				ID:          "candidate-b",
-				ModuleName:  "alpha",
-				Instruction: "alpha b",
-				ComponentTexts: map[string]string{
-					"alpha": "alpha b",
-				},
-				Fitness: 0.4,
-			},
-		},
-	}
-	gepa.state.PopulationHistory = []*Population{population}
-
-	err := gepa.evaluateValidationPopulation(
-		context.Background(),
-		newCandidateEvaluationTestProgram("alpha base"),
-		[]core.Example{{Outputs: map[string]any{"output": "alpha b"}}},
-		exactOutputMetric,
-	)
-	require.NoError(t, err)
-
-	best := gepa.state.BestValidationCandidate
-	require.NotNil(t, best)
-	assert.Equal(t, "candidate-b", best.ID)
-	assert.Equal(t, 1.0, gepa.state.BestValidationFitness)
-	require.NotNil(t, gepa.state.GetCandidateValidationEvaluation("candidate-a"))
-	require.NotNil(t, gepa.state.GetCandidateValidationEvaluation("candidate-b"))
-
-	frontier, coverage := gepa.state.ValidationFrontierSnapshot()
-	require.Len(t, frontier, 1)
-	assert.Equal(t, "candidate-b", frontier[0].CandidateID)
-	assert.Equal(t, 1, coverage["candidate-b"])
-}
-
-func TestEvaluateValidationPopulationReusesCachedEvaluations(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-		rng:    rand.New(rand.NewSource(1)),
-	}
-	gepa.config.ConcurrencyLevel = 1
-
-	population := &Population{
-		Generation: 0,
-		Candidates: []*GEPACandidate{
-			{
-				ID:          "candidate-a",
-				ModuleName:  "alpha",
-				Instruction: "alpha a",
-				ComponentTexts: map[string]string{
-					"alpha": "alpha a",
-				},
-			},
-			{
-				ID:          "candidate-b",
-				ModuleName:  "alpha",
-				Instruction: "alpha b",
-				ComponentTexts: map[string]string{
-					"alpha": "alpha b",
-				},
-			},
-		},
-	}
-	gepa.state.PopulationHistory = []*Population{population}
-
-	executions := 0
-	program := newCountingCandidateEvaluationProgram("alpha base", &executions)
-	validationExamples := []core.Example{{Outputs: map[string]any{"output": "alpha a"}}}
-
-	err := gepa.evaluateValidationPopulation(context.Background(), program, validationExamples, exactOutputMetric)
-	require.NoError(t, err)
-	assert.Equal(t, 2, executions)
-
-	err = gepa.evaluateValidationPopulation(context.Background(), program, validationExamples, exactOutputMetric)
-	require.NoError(t, err)
-	assert.Equal(t, 2, executions)
-}
-
-func TestEvaluateValidationPopulationHandlesMixedCachedAndUncachedCandidates(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-		rng:    rand.New(rand.NewSource(1)),
-	}
-	gepa.config.ConcurrencyLevel = 2
-
-	population := &Population{
-		Generation: 1,
-		Candidates: []*GEPACandidate{
-			{
-				ID:          "candidate-a",
-				ModuleName:  "alpha",
-				Instruction: "alpha a",
-				ComponentTexts: map[string]string{
-					"alpha": "alpha a",
-				},
-			},
-			{
-				ID:          "candidate-b",
-				ModuleName:  "alpha",
-				Instruction: "alpha b",
-				ComponentTexts: map[string]string{
-					"alpha": "alpha b",
-				},
-			},
-		},
-	}
-	gepa.state.PopulationHistory = []*Population{population}
-	gepa.state.SetCandidateValidationEvaluations(map[string]*gepaCandidateEvaluation{
-		"candidate-a": {
-			AverageScore: 1.0,
-			Cases: []gepaEvaluationCase{
-				{Outputs: map[string]any{"output": "alpha a"}, Score: 1.0},
-			},
-		},
-	})
-
-	executions := 0
-	program := newCountingCandidateEvaluationProgram("alpha base", &executions)
-	validationExamples := []core.Example{{Outputs: map[string]any{"output": "alpha a"}}}
-
-	err := gepa.evaluateValidationPopulation(context.Background(), program, validationExamples, exactOutputMetric)
-	require.NoError(t, err)
-	assert.Equal(t, 1, executions)
-	require.NotNil(t, gepa.state.GetCandidateValidationEvaluation("candidate-a"))
-	require.NotNil(t, gepa.state.GetCandidateValidationEvaluation("candidate-b"))
-}
-
-func TestEvaluateValidationPopulationPreservesAllTimeBestValidationCandidate(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-		rng:    rand.New(rand.NewSource(1)),
-	}
-	gepa.config.ConcurrencyLevel = 1
-
-	validationExamples := []core.Example{{Outputs: map[string]any{"output": "alpha a"}}}
-	program := newCandidateEvaluationTestProgram("alpha base")
-
-	gepa.state.PopulationHistory = []*Population{{
-		Generation: 0,
-		Candidates: []*GEPACandidate{{
-			ID:          "candidate-a",
-			ModuleName:  "alpha",
-			Instruction: "alpha a",
-			ComponentTexts: map[string]string{
-				"alpha": "alpha a",
-			},
-		}},
-	}}
-	err := gepa.evaluateValidationPopulation(context.Background(), program, validationExamples, exactOutputMetric)
-	require.NoError(t, err)
-	require.NotNil(t, gepa.state.BestValidationCandidate)
-	assert.Equal(t, "candidate-a", gepa.state.BestValidationCandidate.ID)
-	assert.Equal(t, 1.0, gepa.state.BestValidationFitness)
-
-	gepa.state.PopulationHistory = []*Population{{
-		Generation: 1,
-		Candidates: []*GEPACandidate{{
-			ID:          "candidate-b",
-			ModuleName:  "alpha",
-			Instruction: "alpha b",
-			ComponentTexts: map[string]string{
-				"alpha": "alpha b",
-			},
-		}},
-	}}
-	err = gepa.evaluateValidationPopulation(context.Background(), program, validationExamples, exactOutputMetric)
-	require.NoError(t, err)
-	require.NotNil(t, gepa.state.BestValidationCandidate)
-	assert.Equal(t, "candidate-a", gepa.state.BestValidationCandidate.ID)
-	assert.Equal(t, 1.0, gepa.state.BestValidationFitness)
 }
 
 func TestBuildValidationFrontierTracksCoverage(t *testing.T) {
@@ -1769,291 +1513,6 @@ func TestSelectCandidateForUpdateFallsBackWhenValidationCoverageIsPartial(t *tes
 	selected := gepa.selectCandidateForUpdate(population)
 	require.NotNil(t, selected)
 	assert.Equal(t, "candidate-a", selected.ID)
-}
-
-func TestEvaluatePopulationSnapshotsBatchOnce(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-		rng:    rand.New(rand.NewSource(1)),
-	}
-	gepa.config.ConcurrencyLevel = 2
-	gepa.config.EvaluationBatchSize = 2
-
-	candidate1 := &GEPACandidate{
-		ID:          "candidate-1",
-		ModuleName:  "alpha",
-		Instruction: "match",
-		ComponentTexts: map[string]string{
-			"alpha": "match",
-		},
-	}
-	candidate2 := &GEPACandidate{
-		ID:          "candidate-2",
-		ModuleName:  "alpha",
-		Instruction: "miss",
-		ComponentTexts: map[string]string{
-			"alpha": "miss",
-		},
-	}
-	gepa.state.PopulationHistory = []*Population{{
-		Generation: 0,
-		Candidates: []*GEPACandidate{candidate1, candidate2},
-	}}
-
-	program := newCandidateEvaluationTestProgram("alpha base")
-
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": "match"}},
-		{Outputs: map[string]any{"output": "match"}},
-		{Outputs: map[string]any{"output": "unused"}},
-	})
-	err := gepa.evaluatePopulation(context.Background(), program, dataset, exactOutputMetric)
-	require.NoError(t, err)
-
-	assert.Equal(t, 1.0, candidate1.Fitness)
-	assert.Equal(t, 0.0, candidate2.Fitness)
-
-	storedEvaluation := gepa.state.GetCandidateEvaluation(candidate1.ID)
-	require.NotNil(t, storedEvaluation)
-	require.Len(t, storedEvaluation.Cases, 2)
-	assert.Equal(t, 2.0, storedEvaluation.TotalScore)
-	assert.Equal(t, 1.0, storedEvaluation.AverageScore)
-
-	resetCalls, nextCalls := dataset.counts()
-	assert.Equal(t, 1, resetCalls)
-	assert.Equal(t, 2, nextCalls)
-}
-
-func TestMutateAcceptsImprovingProposalOnMinibatch(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	mockLLM.On("Generate", mock.Anything, mock.Anything, mock.Anything).Return(&core.LLMResponse{
-		Content: "alpha tuned",
-	}, nil)
-
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate:        1.0,
-			EvaluationBatchSize: 2,
-		},
-		state:         NewGEPAState(),
-		generationLLM: mockLLM,
-		rng:           rand.New(rand.NewSource(1)),
-	}
-
-	baseline := &GEPACandidate{
-		ID:          "baseline",
-		ModuleName:  "alpha",
-		Instruction: "alpha base",
-		Fitness:     0.0,
-	}
-
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": "alpha tuned"}},
-		{Outputs: map[string]any{"output": "alpha tuned"}},
-	})
-	adapter := gepa.newEvaluationAdapter(newCandidateEvaluationTestProgram("alpha base"), dataset, exactOutputMetric)
-	gepa.setLatestEvaluationAdapter(adapter)
-	gepa.state.SetCandidateEvaluations(map[string]*gepaCandidateEvaluation{
-		baseline.ID: gepa.evaluateCandidateWithAdapter(context.Background(), baseline, adapter),
-	})
-
-	mutated, _ := gepa.mutate(context.Background(), baseline)
-	require.NotNil(t, mutated)
-	assert.NotEqual(t, baseline.ID, mutated.ID)
-	assert.Equal(t, "alpha tuned", mutated.Instruction)
-	assert.Equal(t, 1.0, mutated.Fitness)
-	assert.Equal(t, true, mutated.Metadata["proposal_accepted"])
-	assert.Equal(t, 0.0, mutated.Metadata["proposal_baseline_total"])
-	assert.Equal(t, 2.0, mutated.Metadata["proposal_candidate_total"])
-	assert.Equal(t, 0.0, mutated.Metadata["proposal_baseline_average"])
-	assert.Equal(t, 1.0, mutated.Metadata["proposal_candidate_average"])
-
-	// The next equally sized batch gives both parent and child a total of 1. Comparing
-	// against the cached parent total of 0 from the old batch would accept it.
-	nextBatch := gepa.newEvaluationAdapterForExamples(
-		newCandidateEvaluationTestProgram("alpha base"),
-		[]core.Example{
-			{Outputs: map[string]any{"output": "alpha base"}},
-			{Outputs: map[string]any{"output": "alpha tuned"}},
-		}, exactOutputMetric,
-	)
-	gepa.setLatestEvaluationAdapter(nextBatch)
-	rejected, _ := gepa.mutate(context.Background(), baseline)
-	assert.Same(t, baseline, rejected, "acceptance must compare parent and child on the new batch")
-}
-
-func TestMutateRejectsNonImprovingProposalOnMinibatch(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	mockLLM.On("Generate", mock.Anything, mock.Anything, mock.Anything).Return(&core.LLMResponse{
-		Content: "alpha worse",
-	}, nil)
-
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate:        1.0,
-			EvaluationBatchSize: 2,
-		},
-		state:         NewGEPAState(),
-		generationLLM: mockLLM,
-		rng:           rand.New(rand.NewSource(1)),
-	}
-
-	baseline := &GEPACandidate{
-		ID:          "baseline",
-		ModuleName:  "alpha",
-		Instruction: "alpha base",
-		Fitness:     1.0,
-	}
-
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": "alpha base"}},
-		{Outputs: map[string]any{"output": "alpha base"}},
-	})
-	adapter := gepa.newEvaluationAdapter(newCandidateEvaluationTestProgram("alpha base"), dataset, exactOutputMetric)
-	gepa.setLatestEvaluationAdapter(adapter)
-	gepa.state.SetCandidateEvaluations(map[string]*gepaCandidateEvaluation{
-		baseline.ID: gepa.evaluateCandidateWithAdapter(context.Background(), baseline, adapter),
-	})
-
-	mutated, _ := gepa.mutate(context.Background(), baseline)
-	require.NotNil(t, mutated)
-	assert.Same(t, baseline, mutated)
-	assert.Equal(t, "alpha base", mutated.Instruction)
-}
-
-func TestMutateSkipsAcceptanceForNoOpFallbackMutation(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	mockLLM.On("Generate", mock.Anything, mock.Anything, mock.Anything).Return((*core.LLMResponse)(nil), fmt.Errorf("boom"))
-
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate:        1.0,
-			EvaluationBatchSize: 2,
-		},
-		state:         NewGEPAState(),
-		generationLLM: mockLLM,
-		rng:           rand.New(rand.NewSource(1)),
-	}
-
-	executeCalls := 0
-	program := core.NewProgramWithForwardFactory(map[string]core.Module{
-		"alpha": newStaticCandidateTestModule(""),
-	}, func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-		return func(context.Context, map[string]any) (map[string]any, error) {
-			executeCalls++
-			return map[string]any{"output": modules["alpha"].GetSignature().Instruction}, nil
-		}
-	})
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": ""}},
-	})
-	gepa.setLatestEvaluationAdapter(gepa.newEvaluationAdapter(program, dataset, exactOutputMetric))
-
-	baseline := &GEPACandidate{
-		ID:          "empty",
-		ModuleName:  "alpha",
-		Instruction: "",
-	}
-
-	mutated, _ := gepa.mutate(context.Background(), baseline)
-	assert.Same(t, baseline, mutated)
-	assert.Equal(t, 0, executeCalls)
-}
-
-func TestMutateAcceptsProposalUsingTotalScore(t *testing.T) {
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			EvaluationBatchSize: 2,
-		},
-		state: NewGEPAState(),
-	}
-
-	program := core.NewProgramWithForwardFactory(map[string]core.Module{
-		"alpha": newStaticCandidateTestModule("fragile"),
-	}, func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-		return func(_ context.Context, inputs map[string]any) (map[string]any, error) {
-			instruction := modules["alpha"].GetSignature().Instruction
-			if instruction == "fragile" && inputs["case"] == "hard" {
-				return nil, fmt.Errorf("hard-case failure")
-			}
-			return map[string]any{"output": "ok"}, nil
-		}
-	})
-	weightedMetric := func(expected, actual map[string]any) float64 {
-		if expected["output"] != actual["output"] {
-			return 0.0
-		}
-		return expected["weight"].(float64)
-	}
-	dataset := newCountingDataset([]core.Example{
-		{
-			Inputs:  map[string]any{"case": "easy"},
-			Outputs: map[string]any{"output": "ok", "weight": 1.0},
-		},
-		{
-			Inputs:  map[string]any{"case": "hard"},
-			Outputs: map[string]any{"output": "ok", "weight": 0.6},
-		},
-	})
-	adapter := gepa.newEvaluationAdapter(program, dataset, weightedMetric)
-	gepa.setLatestEvaluationAdapter(adapter)
-
-	baseline := &GEPACandidate{
-		ID:          "fragile-parent",
-		ModuleName:  "alpha",
-		Instruction: "fragile",
-	}
-	proposed := &GEPACandidate{
-		ID:          "robust-child",
-		ModuleName:  "alpha",
-		Instruction: "robust instruction",
-	}
-	gepa.state.SetCandidateEvaluations(map[string]*gepaCandidateEvaluation{
-		baseline.ID: gepa.evaluateCandidateWithAdapter(context.Background(), baseline, adapter),
-	})
-
-	accepted := gepa.acceptMutationProposal(context.Background(), baseline, proposed)
-	require.NotNil(t, accepted)
-	assert.Same(t, proposed, accepted)
-	assert.Equal(t, "robust instruction", accepted.Instruction)
-	assert.Equal(t, 1.6, accepted.Metadata["proposal_candidate_total"])
-	assert.Equal(t, 1.0, accepted.Metadata["proposal_baseline_total"])
-	assert.Equal(t, 0.8, accepted.Metadata["proposal_candidate_average"])
-	assert.Equal(t, 0.5, accepted.Metadata["proposal_baseline_average"], "the failed execution counts as zero, not dropped")
-}
-
-func TestMaterializeEvaluationBatchUsesSingleExampleForNonPositiveBatchSize(t *testing.T) {
-	tests := []struct {
-		name      string
-		batchSize int
-	}{
-		{name: "zero", batchSize: 0},
-		{name: "negative", batchSize: -3},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			gepa := &GEPA{
-				config: DefaultGEPAConfig(),
-				state:  NewGEPAState(),
-			}
-			gepa.config.EvaluationBatchSize = tt.batchSize
-
-			dataset := newCountingDataset([]core.Example{
-				{Outputs: map[string]any{"output": "first"}},
-				{Outputs: map[string]any{"output": "second"}},
-			})
-
-			batch := gepa.materializeEvaluationBatch(dataset)
-			require.Len(t, batch, 1)
-			assert.Equal(t, "first", batch[0].Outputs["output"])
-
-			resetCalls, nextCalls := dataset.counts()
-			assert.Equal(t, 1, resetCalls)
-			assert.Equal(t, 1, nextCalls)
-		})
-	}
 }
 
 func TestCompileMaterializesDatasetOnceForIterativeLoop(t *testing.T) {
@@ -2380,11 +1839,6 @@ func TestEvolutionaryOperators(t *testing.T) {
 	// Test tournament selection
 	selected := gepa.tournamentSelection(population, 2)
 	assert.Len(t, selected, 2)
-
-	// Test mutation
-	mutated, _ := gepa.mutate(context.Background(), candidates[0])
-	assert.NotEqual(t, candidates[0].ID, mutated.ID)
-	assert.Equal(t, candidates[0].Generation+1, mutated.Generation)
 }
 
 func TestGEPACompileBasic(t *testing.T) {
@@ -2402,25 +1856,7 @@ func TestGEPACompileBasic(t *testing.T) {
 	gepa, err := NewGEPA(config)
 	require.NoError(t, err)
 
-	// Create test module with proper mock setup
-	// We'll create a shared mock module that handles all calls
-	mockModule := testutil.NewMockModule("Process the input.")
-
-	// Allow unlimited SetSignature calls for cloned modules
-	mockModule.On("SetSignature", mock.Anything).Return().Maybe()
-
-	// Setup Clone to return itself for simplicity in testing
-	mockModule.On("Clone").Return(mockModule).Maybe()
-
-	// Create test program
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"test_module": mockModule},
-		func(map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return map[string]any{"output": "test response"}, nil
-			}
-		},
-	)
+	program := core.NewProgramFromModule("test_module", newStaticCandidateTestModule("Process the input."))
 
 	// Create test dataset
 	dataset := testutil.NewMockDataset([]core.Example{
@@ -2452,40 +1888,6 @@ func TestGEPACompileBasic(t *testing.T) {
 	// Verify population history
 	assert.NotEmpty(t, state.PopulationHistory)
 	assert.GreaterOrEqual(t, len(state.PopulationHistory), 1)
-}
-
-func TestReflectionParsing(t *testing.T) {
-	// Set up mock LLM
-	mockLLM := &testutil.MockLLM{}
-	setupGEPAMockLLM(mockLLM)
-	core.SetDefaultLLM(mockLLM)
-
-	gepa, err := NewGEPA(DefaultGEPAConfig())
-	require.NoError(t, err)
-
-	reflectionContent := `STRENGTHS:
-- Clear and concise instruction
-- Easy to understand
-
-WEAKNESSES:
-- Lacks specific details
-- Could be more comprehensive
-
-SUGGESTIONS:
-- Add examples
-- Include format specifications
-
-CONFIDENCE: 0.75`
-
-	reflection := gepa.parseReflectionResponse(reflectionContent, "test-candidate")
-
-	assert.Equal(t, "test-candidate", reflection.CandidateID)
-	assert.Len(t, reflection.Strengths, 2)
-	assert.Contains(t, reflection.Strengths[0], "Clear and concise")
-	assert.Len(t, reflection.Weaknesses, 2)
-	assert.Contains(t, reflection.Weaknesses[0], "Lacks specific details")
-	assert.Len(t, reflection.Suggestions, 2)
-	assert.Contains(t, reflection.Suggestions[0], "Add examples")
 }
 
 func TestConvergenceDetection(t *testing.T) {
@@ -2537,209 +1939,6 @@ func TestAdvancedSelectionStrategies(t *testing.T) {
 	assert.Len(t, selected, 2)
 }
 
-func TestReflectionEngine(t *testing.T) {
-	// Set up mock LLM
-	mockLLM := &testutil.MockLLM{}
-	setupGEPAMockLLM(mockLLM)
-	core.SetDefaultLLM(mockLLM)
-
-	gepa, err := NewGEPA(DefaultGEPAConfig())
-	require.NoError(t, err)
-
-	ctx := context.Background()
-	candidate := &GEPACandidate{
-		ID:          "reflection-candidate",
-		ModuleName:  "test_module",
-		Instruction: "Test instruction for reflection",
-		Fitness:     0.8,
-		Generation:  1,
-	}
-
-	// Add some execution traces
-	traces := []ExecutionTrace{
-		{
-			CandidateID: candidate.ID,
-			Success:     true,
-			Duration:    100 * time.Millisecond,
-		},
-		{
-			CandidateID: candidate.ID,
-			Success:     false,
-			Duration:    200 * time.Millisecond,
-		},
-	}
-
-	for _, trace := range traces {
-		gepa.state.AddTrace(&trace)
-	}
-
-	// Test execution pattern analysis
-	patterns := gepa.analyzeExecutionPatterns(traces)
-	assert.NotNil(t, patterns)
-	assert.Equal(t, 2, patterns.TotalExecutions)
-	assert.Equal(t, 1, patterns.SuccessCount)
-	assert.Equal(t, 0.5, patterns.SuccessRate)
-
-	// Test reflection prompt building
-	prompt := gepa.buildReflectionPrompt(candidate, patterns, nil)
-	assert.Contains(t, prompt, candidate.Instruction)
-	assert.Contains(t, prompt, "STRENGTHS")
-	assert.Contains(t, prompt, "WEAKNESSES")
-
-	// Test reflection on candidate
-	reflection, err := gepa.reflectOnCandidate(ctx, candidate, nil, traces)
-	require.NoError(t, err)
-	assert.Equal(t, candidate.ID, reflection.CandidateID)
-}
-
-func TestReflectionEngine_UsesRichTraceEvidence(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	setupGEPAMockLLM(mockLLM)
-	core.SetDefaultLLM(mockLLM)
-
-	gepa, err := NewGEPA(DefaultGEPAConfig())
-	require.NoError(t, err)
-
-	candidate := &GEPACandidate{
-		ID:          "rich-trace-candidate",
-		ModuleName:  "skill_pack",
-		Instruction: "Use the repository debugging guide.",
-		Fitness:     0.6,
-		Generation:  1,
-	}
-
-	traces := []ExecutionTrace{
-		{
-			CandidateID: candidate.ID,
-			Success:     false,
-			Duration:    150 * time.Millisecond,
-			Error:       fmt.Errorf("comparison failed"),
-			ContextData: map[string]any{
-				"rich_trace_evidence": []string{
-					"termination=max_iterations",
-					"failed_test=output:answer",
-				},
-				"termination_cause": "max_iterations",
-				"failed_tests":      []string{"output:answer"},
-			},
-		},
-	}
-
-	patterns := gepa.analyzeExecutionPatterns(traces)
-	require.NotNil(t, patterns)
-	assert.Len(t, patterns.RichTraceEvidence, 2)
-	assert.Contains(t, patterns.RichTraceEvidence, "termination=max_iterations (seen 1x)")
-	assert.Contains(t, patterns.RichTraceEvidence, "failed_test=output:answer (seen 1x)")
-
-	prompt := gepa.buildReflectionPrompt(candidate, patterns, nil)
-	assert.Contains(t, prompt, "RICH TRACE EVIDENCE:")
-	assert.Contains(t, prompt, "termination=max_iterations (seen 1x)")
-	assert.Contains(t, prompt, "failed_test=output:answer (seen 1x)")
-}
-
-func TestBuildReflectionPromptIncludesExampleLevelEvidence(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-	}
-
-	candidate := &GEPACandidate{
-		ID:          "reflection-evidence-candidate",
-		ModuleName:  "alpha",
-		Instruction: "Return the tuned answer.",
-		Fitness:     0.4,
-		Generation:  2,
-	}
-	patterns := &ExecutionPatterns{
-		SuccessRate:         0.5,
-		SuccessCount:        1,
-		TotalExecutions:     2,
-		AverageResponseTime: 120 * time.Millisecond,
-		CommonFailures:      []string{"comparison_error"},
-		QualityIndicators:   []string{"variable_performance"},
-		RichTraceEvidence:   []string{"termination=max_iterations (seen 1x)"},
-	}
-	evaluation := &gepaCandidateEvaluation{
-		Candidate: candidate,
-		Cases: []gepaEvaluationCase{
-			{
-				Example: core.Example{
-					Inputs:  map[string]any{"question": "What is DSPy?"},
-					Outputs: map[string]any{"output": "framework"},
-				},
-				Outputs: map[string]any{"output": "wrong"},
-				Score:   0.0,
-				Err:     fmt.Errorf("comparison failed"),
-			},
-			{
-				Example: core.Example{
-					Inputs:  map[string]any{"question": "What is GEPA?"},
-					Outputs: map[string]any{"output": "optimizer"},
-				},
-				Outputs: map[string]any{"output": "optimizer"},
-				Score:   1.0,
-			},
-		},
-		AverageScore: 0.5,
-	}
-
-	reflectionInput := gepa.buildReflectionInput(evaluation)
-	require.NotNil(t, reflectionInput)
-	prompt := gepa.buildReflectionPrompt(candidate, patterns, reflectionInput)
-
-	assert.Contains(t, prompt, "EXAMPLE-LEVEL EVIDENCE:")
-	assert.Contains(t, prompt, "Worst Cases:")
-	assert.Contains(t, prompt, `{"question":"What is DSPy?"}`)
-	assert.Contains(t, prompt, `{"output":"wrong"}`)
-	assert.Contains(t, prompt, "Representative Successes:")
-	assert.Contains(t, prompt, `{"question":"What is GEPA?"}`)
-}
-
-func TestBuildReflectionPromptIncludesMetricFeedbackEvidence(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-	}
-
-	candidate := &GEPACandidate{
-		ID:          "reflection-feedback-candidate",
-		ModuleName:  "alpha",
-		Instruction: "Return the tuned answer.",
-		Fitness:     0.4,
-		Generation:  2,
-	}
-	patterns := &ExecutionPatterns{
-		SuccessRate:         0.0,
-		SuccessCount:        0,
-		TotalExecutions:     1,
-		AverageResponseTime: 120 * time.Millisecond,
-		CommonFailures:      []string{"comparison_error"},
-		QualityIndicators:   []string{"variable_performance"},
-	}
-	evaluation := &gepaCandidateEvaluation{
-		Candidate: candidate,
-		Cases: []gepaEvaluationCase{
-			{
-				Example: core.Example{
-					Inputs:  map[string]any{"question": "What is DSPy?"},
-					Outputs: map[string]any{"output": "framework"},
-				},
-				Outputs:        map[string]any{"output": "library"},
-				Score:          0.0,
-				Feedback:       "Use the framework terminology, not a generic library label.",
-				FeedbackTarget: "alpha",
-			},
-		},
-	}
-
-	reflectionInput := gepa.buildReflectionInput(evaluation)
-	require.NotNil(t, reflectionInput)
-	prompt := gepa.buildReflectionPrompt(candidate, patterns, reflectionInput)
-
-	assert.Contains(t, prompt, "Feedback Target: alpha")
-	assert.Contains(t, prompt, "Feedback: Use the framework terminology, not a generic library label.")
-}
-
 func TestBuildReflectionInputBoundsWorstCases(t *testing.T) {
 	gepa := &GEPA{
 		config: DefaultGEPAConfig(),
@@ -2758,201 +1957,19 @@ func TestBuildReflectionInputBoundsWorstCases(t *testing.T) {
 		})
 	}
 
+	// A failed call takes priority over a completed case with the same score.
+	cases[3].Err = assert.AnError
+	cases[3].Score = 0
 	reflectionInput := gepa.buildReflectionInput(&gepaCandidateEvaluation{
 		Cases:        cases,
-		AverageScore: 0.2,
+		AverageScore: 0.14,
 	})
 	require.NotNil(t, reflectionInput)
 	assert.Len(t, reflectionInput.WorstCases, maxReflectionWorstCases)
 	assert.Len(t, reflectionInput.BestCases, maxReflectionBestCases)
-	assert.Equal(t, `{"question":"q-0"}`, reflectionInput.WorstCases[0].InputSummary)
+	assert.Equal(t, `{"question":"q-3"}`, reflectionInput.WorstCases[0].InputSummary)
+	assert.Equal(t, `{"question":"q-0"}`, reflectionInput.WorstCases[1].InputSummary)
 	assert.Equal(t, `{"question":"q-4"}`, reflectionInput.BestCases[0].InputSummary)
-}
-
-func TestPerformReflectionCachesLatestCandidateReflections(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	setupGEPAMockLLM(mockLLM)
-	core.SetDefaultLLM(mockLLM)
-
-	gepa, err := NewGEPA(DefaultGEPAConfig())
-	require.NoError(t, err)
-
-	candidate := &GEPACandidate{
-		ID:          "reflection-cache-candidate",
-		ModuleName:  "alpha",
-		Instruction: "Return the best answer.",
-		Fitness:     0.5,
-		Generation:  1,
-	}
-	gepa.state.PopulationHistory = append(gepa.state.PopulationHistory, &Population{
-		Candidates: []*GEPACandidate{candidate},
-		Generation: 1,
-	})
-	gepa.state.SetCandidateEvaluations(map[string]*gepaCandidateEvaluation{
-		candidate.ID: {
-			Candidate: candidate,
-			Cases: []gepaEvaluationCase{
-				{
-					Example: core.Example{
-						Inputs:  map[string]any{"question": "What is GEPA?"},
-						Outputs: map[string]any{"output": "optimizer"},
-					},
-					Outputs: map[string]any{"output": "wrong"},
-					Score:   0.0,
-					Err:     fmt.Errorf("mismatch"),
-				},
-			},
-		},
-	})
-
-	err = gepa.performReflection(context.Background(), 1)
-	require.NoError(t, err)
-
-	reflection := gepa.state.GetCandidateReflection(candidate.ID)
-	require.NotNil(t, reflection)
-	assert.Equal(t, candidate.ID, reflection.CandidateID)
-	assert.NotEmpty(t, gepa.state.ReflectionHistory)
-}
-
-func TestMutateUsesReflectionGuidedProposal(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	mockLLM.On("Generate", mock.Anything, mock.MatchedBy(func(prompt string) bool {
-		return strings.Contains(prompt, "REFLECTION SUGGESTIONS:") &&
-			strings.Contains(prompt, "Add a required output format") &&
-			strings.Contains(prompt, "EXAMPLE-LEVEL EVIDENCE:") &&
-			strings.Contains(prompt, `{"question":"What is GEPA?"}`)
-	}), mock.Anything).Return(&core.LLMResponse{
-		Content: `REWRITTEN INSTRUCTION: Answer the question directly and include the final output in a labeled format.`,
-	}, nil).Once()
-
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate: 1.0,
-		},
-		state:         NewGEPAState(),
-		generationLLM: mockLLM,
-		rng:           rand.New(rand.NewSource(42)),
-	}
-
-	candidate := &GEPACandidate{
-		ID:          "guided-parent",
-		ModuleName:  "alpha",
-		Instruction: "Answer the question.",
-		Fitness:     0.3,
-		Generation:  1,
-	}
-	gepa.state.SetCandidateReflections(map[string]*ReflectionResult{
-		candidate.ID: {
-			CandidateID:     candidate.ID,
-			Strengths:       []string{"Direct wording"},
-			Weaknesses:      []string{"Output format is underspecified"},
-			Suggestions:     []string{"Add a required output format"},
-			ConfidenceScore: 0.9,
-			Timestamp:       time.Now(),
-			ReflectionDepth: 1,
-		},
-	})
-	gepa.state.SetCandidateEvaluations(map[string]*gepaCandidateEvaluation{
-		candidate.ID: {
-			Candidate: candidate,
-			Cases: []gepaEvaluationCase{
-				{
-					Example: core.Example{
-						Inputs:  map[string]any{"question": "What is GEPA?"},
-						Outputs: map[string]any{"output": "optimizer"},
-					},
-					Outputs: map[string]any{"output": "plain text"},
-					Score:   0.0,
-					Err:     fmt.Errorf("format mismatch"),
-				},
-			},
-		},
-	})
-
-	mutated, _ := gepa.mutate(context.Background(), candidate)
-	require.NotNil(t, mutated)
-	assert.NotEqual(t, candidate.ID, mutated.ID)
-	assert.Equal(t, "reflection_guided", mutated.Metadata["mutation_type"])
-	assert.Equal(t, candidate.ID, mutated.Metadata["guidance_candidate_id"])
-	assert.Contains(t, mutated.Instruction, "labeled format")
-
-	mockLLM.AssertExpectations(t)
-}
-
-func TestMutateUsesParentReflectionGuidanceForOffspring(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	mockLLM.On("Generate", mock.Anything, mock.MatchedBy(func(prompt string) bool {
-		return strings.Contains(prompt, "GUIDANCE SOURCE CANDIDATE: reflected-parent") &&
-			strings.Contains(prompt, "Mention the required reasoning steps explicitly")
-	}), mock.Anything).Return(&core.LLMResponse{
-		Content: `IMPROVED INSTRUCTION: Solve the task step by step and state the reasoning steps before the final answer.`,
-	}, nil).Once()
-
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate: 1.0,
-		},
-		state:         NewGEPAState(),
-		generationLLM: mockLLM,
-		rng:           rand.New(rand.NewSource(7)),
-	}
-
-	parentID := "reflected-parent"
-	gepa.state.SetCandidateReflections(map[string]*ReflectionResult{
-		parentID: {
-			CandidateID:     parentID,
-			Strengths:       []string{"Good coverage"},
-			Weaknesses:      []string{"Reasoning steps are implicit"},
-			Suggestions:     []string{"Mention the required reasoning steps explicitly"},
-			ConfidenceScore: 0.8,
-			Timestamp:       time.Now(),
-			ReflectionDepth: 1,
-		},
-	})
-
-	offspring := &GEPACandidate{
-		ID:          "child-candidate",
-		ModuleName:  "alpha",
-		Instruction: "Solve the task accurately.",
-		Fitness:     0.4,
-		Generation:  2,
-		ParentIDs:   []string{parentID, "other-parent"},
-	}
-
-	mutated, _ := gepa.mutate(context.Background(), offspring)
-	require.NotNil(t, mutated)
-	assert.Equal(t, "reflection_guided", mutated.Metadata["mutation_type"])
-	assert.Equal(t, parentID, mutated.Metadata["guidance_candidate_id"])
-	assert.Contains(t, mutated.Instruction, "step by step")
-
-	mockLLM.AssertExpectations(t)
-}
-
-func TestHasReflectionGuidanceRequiresActionableFeedback(t *testing.T) {
-	assert.False(t, hasReflectionGuidance(nil))
-	assert.False(t, hasReflectionGuidance(&ReflectionResult{
-		Strengths: []string{"Clear wording"},
-	}))
-	assert.True(t, hasReflectionGuidance(&ReflectionResult{
-		Weaknesses: []string{"Too vague"},
-	}))
-	assert.True(t, hasReflectionGuidance(&ReflectionResult{
-		Suggestions: []string{"Add output format constraints"},
-	}))
-}
-
-func TestExtractInstructionCandidateStripsMultiDigitNumbering(t *testing.T) {
-	gepa := &GEPA{}
-
-	instruction := gepa.extractInstructionCandidate("10. Return the answer in a labeled format.")
-	assert.Equal(t, "Return the answer in a labeled format.", instruction)
-}
-
-func TestExtractInstructionCandidateStripsCodeFences(t *testing.T) {
-	gepa := &GEPA{}
-
-	instruction := gepa.extractInstructionCandidate("```feedback tuned classifier instruction```")
-	assert.Equal(t, "feedback tuned classifier instruction", instruction)
 }
 
 func TestErrorHandlingAndEdgeCases(t *testing.T) {
@@ -2998,169 +2015,6 @@ func TestErrorHandlingAndEdgeCases(t *testing.T) {
 	gepa.state.BestFitness = 1.0
 	gepa.state.ConvergenceStatus.StagnationCount = 0
 	assert.False(t, gepa.hasConverged()) // High fitness but no stagnation
-}
-
-func TestEvolvePopulationUsesCandidateCentricProposalLoop(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	mockLLM.On("Generate", mock.Anything, mock.MatchedBy(func(prompt string) bool {
-		return strings.Contains(prompt, "Apply a")
-	}), mock.Anything).Return(&core.LLMResponse{
-		Content: "Improved instruction for the selected candidate.",
-	}, nil).Once()
-
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate:      1.0,
-			TournamentSize:    1,
-			SelectionStrategy: "tournament",
-		},
-		state:         NewGEPAState(),
-		generationLLM: mockLLM,
-		rng:           rand.New(rand.NewSource(3)),
-	}
-
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": "Improved instruction for the selected candidate."}},
-	})
-	adapter := gepa.newEvaluationAdapter(newCandidateEvaluationTestProgram("alpha base"), dataset, exactOutputMetric)
-	gepa.setLatestEvaluationAdapter(adapter)
-
-	population := &Population{
-		Generation: 0,
-		Candidates: []*GEPACandidate{
-			{ID: "cand-1", ModuleName: "alpha", Instruction: "Base instruction one.", Fitness: 0.8},
-			{ID: "cand-2", ModuleName: "alpha", Instruction: "Base instruction two.", Fitness: 0.6},
-		},
-	}
-	gepa.state.PopulationHistory = []*Population{population}
-
-	err := gepa.evolvePopulation(context.Background())
-	require.NoError(t, err)
-
-	current := gepa.getCurrentPopulation()
-	require.NotNil(t, current)
-	assert.Equal(t, 1, current.Generation)
-	require.Len(t, current.Candidates, 2)
-
-	improvedCount := 0
-	unchangedCount := 0
-	for _, candidate := range current.Candidates {
-		switch candidate.Instruction {
-		case "Improved instruction for the selected candidate.":
-			improvedCount++
-			assert.Equal(t, 1, candidate.Generation)
-			assert.Equal(t, 1.0, candidate.Fitness)
-			require.NotNil(t, gepa.state.GetCandidateEvaluation(candidate.ID))
-		case "Base instruction one.", "Base instruction two.":
-			unchangedCount++
-			assert.Equal(t, 0, candidate.Generation)
-		default:
-			t.Fatalf("unexpected candidate instruction %q", candidate.Instruction)
-		}
-	}
-	assert.Equal(t, 1, improvedCount)
-	assert.Equal(t, 1, unchangedCount)
-
-	mockLLM.AssertExpectations(t)
-}
-
-func TestProposeNextGenerationCandidateAllSelectionUpdatesBothComponents(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	mockLLM.On("Generate", mock.Anything, mock.MatchedBy(func(prompt string) bool {
-		return strings.Contains(prompt, `Original: "alpha base"`)
-	}), mock.Anything).Return(&core.LLMResponse{
-		Content: "alpha improved",
-	}, nil).Once()
-	mockLLM.On("Generate", mock.Anything, mock.MatchedBy(func(prompt string) bool {
-		return strings.Contains(prompt, `Original: "beta base"`)
-	}), mock.Anything).Return(&core.LLMResponse{
-		Content: "beta improved",
-	}, nil).Once()
-
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate:        1.0,
-			SelectionStrategy:   "tournament",
-			TournamentSize:      1,
-			ComponentSelection:  componentSelectionAll,
-			ConcurrencyLevel:    1,
-			EvaluationBatchSize: 1,
-		},
-		state:         NewGEPAState(),
-		generationLLM: mockLLM,
-		rng:           rand.New(rand.NewSource(5)),
-	}
-
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": "alpha improved|beta improved"}},
-	})
-	adapter := gepa.newEvaluationAdapter(
-		newTwoModuleCandidateEvaluationTestProgram("alpha base", "beta base"),
-		dataset,
-		exactOutputMetric,
-	)
-	gepa.setLatestEvaluationAdapter(adapter)
-
-	source := &GEPACandidate{
-		ID:          "candidate",
-		ModuleName:  "alpha",
-		Instruction: "alpha base",
-		ComponentTexts: map[string]string{
-			"alpha": "alpha base",
-			"beta":  "beta base",
-		},
-		Fitness: 0.0,
-	}
-	population := &Population{
-		Generation: 1,
-		Candidates: []*GEPACandidate{source},
-	}
-
-	proposed, _ := gepa.proposeNextGenerationCandidate(context.Background(), population, source, 2)
-	require.NotNil(t, proposed)
-	assert.Equal(t, 2, proposed.Generation)
-	assert.Equal(t, 1.0, proposed.Fitness)
-	assert.Equal(t, "beta", proposed.ModuleName)
-	assert.Equal(t, "beta improved", proposed.Instruction)
-	assert.Equal(t, map[string]string{
-		"alpha": "alpha improved",
-		"beta":  "beta improved",
-	}, proposed.ComponentTexts)
-	assert.Equal(t, "multi_component_update", proposed.Metadata["proposal_type"])
-	assert.Equal(t, true, proposed.Metadata["component_update_all"])
-	assert.Equal(t, 0, proposed.Metadata[gepaComponentSelectionCursorMetadataKey])
-
-	mockLLM.AssertExpectations(t)
-}
-
-func TestProposeNextGenerationCandidateCarriesRoundRobinCursorForward(t *testing.T) {
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate:       0.0,
-			ComponentSelection: componentSelectionRoundRobin,
-		},
-		state: NewGEPAState(),
-		rng:   rand.New(rand.NewSource(1)),
-	}
-
-	source := &GEPACandidate{
-		ID:          "candidate",
-		ModuleName:  "alpha",
-		Instruction: "alpha base",
-		ComponentTexts: map[string]string{
-			"alpha": "alpha base",
-			"beta":  "beta base",
-		},
-		Metadata: map[string]any{
-			gepaComponentSelectionCursorMetadataKey: 0,
-		},
-	}
-	population := &Population{Generation: 1, Candidates: []*GEPACandidate{source}}
-
-	proposed, _ := gepa.proposeNextGenerationCandidate(context.Background(), population, source, 2)
-	require.NotNil(t, proposed)
-	assert.Equal(t, source.ID, proposed.ID)
-	assert.Equal(t, 1, proposed.Metadata[gepaComponentSelectionCursorMetadataKey])
 }
 
 func TestFindClosestCommonAncestorPrefersNearestSharedAncestor(t *testing.T) {
@@ -3251,411 +2105,6 @@ func TestBuildAncestorMergedCandidateAdoptsPartnerOnlyComponents(t *testing.T) {
 	assert.Equal(t, buildAncestorMergeAttemptKey("source", "partner", "ancestor", []string{"beta"}), merged.Metadata["merge_attempt_key"])
 }
 
-func newAncestorMergeProposalTestFixture() (*GEPA, *Population, *GEPACandidate, *GEPACandidate) {
-	generationLLM := &countingLLM{}
-	gepa := &GEPA{
-		config:        DefaultGEPAConfig(),
-		state:         NewGEPAState(),
-		generationLLM: generationLLM,
-		rng:           rand.New(rand.NewSource(9)),
-	}
-
-	root := &GEPACandidate{
-		ID:          "root",
-		ModuleName:  "alpha",
-		Instruction: "alpha base",
-		ComponentTexts: map[string]string{
-			"alpha": "alpha base",
-			"beta":  "beta base",
-		},
-		Fitness: 0.0,
-	}
-	source := &GEPACandidate{
-		ID:          "source",
-		ModuleName:  "alpha",
-		Instruction: "alpha tuned",
-		ComponentTexts: map[string]string{
-			"alpha": "alpha tuned",
-			"beta":  "beta base",
-		},
-		ParentIDs: []string{"root"},
-		Fitness:   0.0,
-	}
-	partner := &GEPACandidate{
-		ID:          "partner",
-		ModuleName:  "beta",
-		Instruction: "beta tuned",
-		ComponentTexts: map[string]string{
-			"alpha": "alpha base",
-			"beta":  "beta tuned",
-		},
-		ParentIDs: []string{"root"},
-		Fitness:   0.0,
-	}
-	current := &Population{
-		Generation: 1,
-		Candidates: []*GEPACandidate{source, partner},
-	}
-	gepa.state.PopulationHistory = []*Population{
-		{Generation: 0, Candidates: []*GEPACandidate{root}},
-		current,
-	}
-	gepa.state.SetValidationFrontier(nil, map[string]int{
-		"source":  2,
-		"partner": 1,
-	})
-
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": "alpha tuned|beta tuned"}},
-	})
-	adapter := gepa.newEvaluationAdapter(
-		newTwoModuleCandidateEvaluationTestProgram("alpha base", "beta base"),
-		dataset,
-		exactOutputMetric,
-	)
-	gepa.setLatestEvaluationAdapter(adapter)
-
-	return gepa, current, source, partner
-}
-
-func TestProposeNextGenerationCandidateUsesAncestorMergeWhenImproving(t *testing.T) {
-	gepa, current, source, _ := newAncestorMergeProposalTestFixture()
-	generationLLM := gepa.generationLLM.(*countingLLM)
-
-	proposed, _ := gepa.proposeNextGenerationCandidate(context.Background(), current, source, 2)
-	require.NotNil(t, proposed)
-
-	assert.Equal(t, 0, generationLLM.generateCalls)
-	assert.Equal(t, 2, proposed.Generation)
-	assert.Equal(t, 1.0, proposed.Fitness)
-	assert.Equal(t, "beta", proposed.ModuleName)
-	assert.Equal(t, "beta tuned", proposed.Instruction)
-	assert.Equal(t, []string{"source", "partner"}, proposed.ParentIDs)
-	assert.Equal(t, map[string]string{
-		"alpha": "alpha tuned",
-		"beta":  "beta tuned",
-	}, proposed.ComponentTexts)
-	assert.Equal(t, "ancestor_merge", proposed.Metadata["proposal_type"])
-	assert.Equal(t, "stratified", proposed.Metadata["merge_acceptance_mode"])
-	assert.Equal(t, 1, gepa.state.MergeInvocations)
-
-	evaluation := gepa.state.GetCandidateEvaluation(proposed.ID)
-	require.NotNil(t, evaluation)
-	assert.Equal(t, 1.0, evaluation.AverageScore)
-	assert.True(t, gepa.state.PerformedMerges[buildAncestorMergeAttemptKey("source", "partner", "root", []string{"beta"})])
-}
-
-func TestTryAncestorMergeProposalSkipsRecordedMergeAttempts(t *testing.T) {
-	gepa, current, source, _ := newAncestorMergeProposalTestFixture()
-	mergeKey := buildAncestorMergeAttemptKey("source", "partner", "root", []string{"beta"})
-	gepa.state.PerformedMerges[mergeKey] = true
-
-	proposed, _ := gepa.tryAncestorMergeProposal(context.Background(), current, source, 2)
-	assert.Nil(t, proposed)
-	assert.Zero(t, gepa.state.MergeInvocations)
-}
-
-func TestTryAncestorMergeProposalHonorsMergeInvocationCap(t *testing.T) {
-	gepa, current, source, _ := newAncestorMergeProposalTestFixture()
-	gepa.config.MaxMergeInvocations = 1
-	gepa.state.MergeInvocations = 1
-
-	proposed, _ := gepa.tryAncestorMergeProposal(context.Background(), current, source, 2)
-	assert.Nil(t, proposed)
-}
-
-func TestStratifiedMergeAcceptanceCaseIndexesBalancesCases(t *testing.T) {
-	sourceEvaluation := &gepaCandidateEvaluation{
-		Cases: []gepaEvaluationCase{
-			{Score: 1.0},
-			{Score: 1.0},
-			{Score: 1.0},
-			{Score: 1.0},
-			{Score: 1.0},
-			{Score: 0.0},
-			{Score: 0.0},
-		},
-	}
-	partnerEvaluation := &gepaCandidateEvaluation{
-		Cases: []gepaEvaluationCase{
-			{Score: 0.0},
-			{Score: 0.0},
-			{Score: 0.0},
-			{Score: 0.0},
-			{Score: 0.0},
-			{Score: 1.0},
-			{Score: 1.0},
-		},
-	}
-
-	caseIndexes, bucketCounts := stratifiedMergeAcceptanceCaseIndexes(sourceEvaluation, partnerEvaluation)
-	assert.Equal(t, []int{0, 1, 5, 6}, caseIndexes)
-	assert.Equal(t, 5, bucketCounts.sourceBetter)
-	assert.Equal(t, 2, bucketCounts.partnerBetter)
-	assert.Equal(t, 0, bucketCounts.tied)
-}
-
-func TestAcceptMergeProposalReevaluatesAcceptedCandidateOnLatestBatch(t *testing.T) {
-	gepa := &GEPA{
-		config: DefaultGEPAConfig(),
-		state:  NewGEPAState(),
-		rng:    rand.New(rand.NewSource(12)),
-	}
-	gepa.config.EvaluationBatchSize = 7
-
-	source := &GEPACandidate{
-		ID:          "source",
-		ModuleName:  "alpha",
-		Instruction: "alpha tuned",
-		ComponentTexts: map[string]string{
-			"alpha": "alpha tuned",
-			"beta":  "beta base",
-		},
-	}
-	partner := &GEPACandidate{
-		ID:          "partner",
-		ModuleName:  "beta",
-		Instruction: "beta tuned",
-		ComponentTexts: map[string]string{
-			"alpha": "alpha base",
-			"beta":  "beta tuned",
-		},
-	}
-	proposed := &GEPACandidate{
-		ID:          "merged",
-		ModuleName:  "beta",
-		Instruction: "beta tuned",
-		ComponentTexts: map[string]string{
-			"alpha": "alpha tuned",
-			"beta":  "beta tuned",
-		},
-		Metadata: map[string]any{
-			"proposal_type": "ancestor_merge",
-		},
-	}
-
-	dataset := datasets.NewSimpleDataset([]core.Example{
-		{Outputs: map[string]any{"output": "alpha tuned|beta base"}},
-		{Outputs: map[string]any{"output": "alpha tuned|beta base"}},
-		{Outputs: map[string]any{"output": "alpha tuned|beta base"}},
-		{Outputs: map[string]any{"output": "alpha tuned|beta base"}},
-		{Outputs: map[string]any{"output": "alpha tuned|beta base"}},
-		{Outputs: map[string]any{"output": "alpha base|beta tuned"}},
-		{Outputs: map[string]any{"output": "alpha base|beta tuned"}},
-	})
-	adapter := gepa.newEvaluationAdapter(
-		newTwoModuleCandidateEvaluationTestProgram("alpha base", "beta base"),
-		dataset,
-		func(expected, actual map[string]any) float64 {
-			if actual["output"] == "alpha tuned|beta tuned" {
-				return 1
-			}
-			return exactOutputMetric(expected, actual)
-		},
-	)
-	gepa.setLatestEvaluationAdapter(adapter)
-	gepa.state.SetCandidateEvaluations(map[string]*gepaCandidateEvaluation{
-		"source":  gepa.evaluateCandidateWithAdapter(context.Background(), source, adapter),
-		"partner": gepa.evaluateCandidateWithAdapter(context.Background(), partner, adapter),
-	})
-
-	accepted := gepa.acceptMergeProposal(context.Background(), source, partner, proposed)
-	require.NotNil(t, accepted)
-	assert.Equal(t, "stratified", accepted.Metadata["merge_acceptance_mode"])
-	assert.Equal(t, 4, accepted.Metadata["merge_acceptance_case_count"])
-	assert.Equal(t, 4.0, accepted.Metadata["proposal_candidate_total"])
-	assert.Equal(t, 1.0, accepted.Metadata["merge_post_accept_full_batch_average"])
-
-	evaluation := gepa.state.GetCandidateEvaluation(proposed.ID)
-	require.NotNil(t, evaluation)
-	assert.Len(t, evaluation.Cases, 7)
-	assert.Equal(t, 1.0, evaluation.AverageScore)
-}
-
-func TestEvolvePopulationCarriesForwardCandidatesWithoutSelectedParents(t *testing.T) {
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate:      0.0,
-			TournamentSize:    1,
-			SelectionStrategy: "tournament",
-		},
-		state: NewGEPAState(),
-		rng:   rand.New(rand.NewSource(1)),
-	}
-
-	original := &GEPACandidate{
-		ID:          "solo",
-		ModuleName:  "alpha",
-		Instruction: "Carry me forward.",
-		Generation:  0,
-		Fitness:     0.7,
-	}
-	gepa.state.PopulationHistory = []*Population{{
-		Generation: 0,
-		Candidates: []*GEPACandidate{original},
-	}}
-
-	err := gepa.evolvePopulation(context.Background())
-	require.NoError(t, err)
-
-	current := gepa.getCurrentPopulation()
-	require.NotNil(t, current)
-	assert.Equal(t, 1, current.Generation)
-	require.Len(t, current.Candidates, 1)
-	assert.NotSame(t, original, current.Candidates[0])
-	assert.Equal(t, original.ID, current.Candidates[0].ID)
-	assert.Equal(t, 1, current.Candidates[0].Generation)
-	assert.Equal(t, original.Instruction, current.Candidates[0].Instruction)
-}
-
-func TestEvolvePopulationPreservesMetricEvaluationForUpdatedCandidates(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	mockLLM.On("Generate", mock.Anything, mock.MatchedBy(func(prompt string) bool {
-		return strings.Contains(prompt, "Apply a")
-	}), mock.Anything).Return(&core.LLMResponse{
-		Content: "Improved instruction for the selected candidate.",
-	}, nil).Once()
-
-	gepa := &GEPA{
-		config: &GEPAConfig{
-			MutationRate:      1.0,
-			TournamentSize:    1,
-			SelectionStrategy: "tournament",
-		},
-		state:         NewGEPAState(),
-		generationLLM: mockLLM,
-		rng:           rand.New(rand.NewSource(3)),
-	}
-
-	dataset := newCountingDataset([]core.Example{
-		{Outputs: map[string]any{"output": "Improved instruction for the selected candidate."}},
-	})
-	adapter := gepa.newEvaluationAdapter(newCandidateEvaluationTestProgram("alpha base"), dataset, exactOutputMetric)
-	gepa.setLatestEvaluationAdapter(adapter)
-
-	population := &Population{
-		Generation: 0,
-		Candidates: []*GEPACandidate{
-			{ID: "cand-1", ModuleName: "alpha", Instruction: "Base instruction one.", Fitness: 0.8},
-			{ID: "cand-2", ModuleName: "alpha", Instruction: "Base instruction two.", Fitness: 0.6},
-		},
-	}
-	gepa.state.PopulationHistory = []*Population{population}
-
-	err := gepa.evolvePopulation(context.Background())
-	require.NoError(t, err)
-
-	current := gepa.getCurrentPopulation()
-	require.NotNil(t, current)
-
-	var updated *GEPACandidate
-	for _, candidate := range current.Candidates {
-		if candidate.Instruction == "Improved instruction for the selected candidate." {
-			updated = candidate
-			break
-		}
-	}
-	require.NotNil(t, updated)
-
-	evaluation := gepa.state.GetCandidateEvaluation(updated.ID)
-	require.NotNil(t, evaluation)
-	assert.Equal(t, 1.0, updated.Fitness)
-	assert.Equal(t, updated.Fitness, evaluation.AverageScore)
-	require.Len(t, evaluation.Cases, 1)
-	assert.Equal(t, 1.0, evaluation.Cases[0].Score)
-}
-
-func TestInterceptorIntegration(t *testing.T) {
-	// Set up mock LLM
-	mockLLM := &testutil.MockLLM{}
-	setupGEPAMockLLM(mockLLM)
-	core.SetDefaultLLM(mockLLM)
-
-	gepa, err := NewGEPA(DefaultGEPAConfig())
-	require.NoError(t, err)
-
-	ctx := gepa.withGEPAState(context.Background())
-
-	// Test GEPA state context functions
-	state := GetGEPAState(ctx)
-	assert.NotNil(t, state)
-
-	// Test execution tracking
-	inputs := map[string]any{"test": "input"}
-	outputs := map[string]any{"test": "output"}
-
-	info := &core.ModuleInfo{
-		ModuleName: "test_module",
-	}
-
-	handler := func(ctx context.Context, inputs map[string]any, opts ...core.Option) (map[string]any, error) {
-		return outputs, nil
-	}
-
-	// Test execution tracker
-	result, err := gepa.gepaExecutionTracker(ctx, inputs, info, handler)
-	require.NoError(t, err)
-	assert.Equal(t, outputs, result)
-
-	// Test reflection logger
-	result3, err := gepa.gepaReflectionLogger(ctx, inputs, info, handler)
-	require.NoError(t, err)
-	assert.Equal(t, outputs, result3)
-}
-
-func TestEvolutionOperationsAdvanced(t *testing.T) {
-	// Set up mock LLM
-	mockLLM := &testutil.MockLLM{}
-	setupGEPAMockLLM(mockLLM)
-	core.SetDefaultLLM(mockLLM)
-
-	gepa, err := NewGEPA(DefaultGEPAConfig())
-	require.NoError(t, err)
-
-	// Test evolution operations
-	ctx := context.Background()
-
-	// Test evolvePopulation
-	candidates := []*GEPACandidate{
-		{ID: "evo-1", Fitness: 0.9, Generation: 0},
-		{ID: "evo-2", Fitness: 0.7, Generation: 0},
-	}
-
-	population := &Population{
-		Candidates: candidates,
-		Generation: 0,
-	}
-
-	gepa.state.PopulationHistory = []*Population{population}
-
-	// Test evolvePopulation function
-	_ = gepa.evolvePopulation(ctx)
-	// This may fail due to empty population but should not panic - we don't check error here
-}
-
-func TestDiversityHotPathsAvoidSemanticSimilarityCalls(t *testing.T) {
-	mockLLM := &testutil.MockLLM{}
-	setupGEPAMockLLM(mockLLM)
-	core.SetDefaultLLM(mockLLM)
-
-	gepa, err := NewGEPA(DefaultGEPAConfig())
-	require.NoError(t, err)
-
-	counter := &countingLLM{}
-	gepa.reflectionLLM = counter
-
-	candidates := []*GEPACandidate{
-		{ID: "a", Instruction: "Answer carefully with factual details."},
-		{ID: "b", Instruction: "Respond carefully with accurate facts."},
-		{ID: "c", Instruction: "Provide a direct, specific answer."},
-	}
-	gepa.state.PopulationHistory = []*Population{{Candidates: candidates}}
-
-	diversity := gepa.assessDiversityContribution("a")
-	assert.GreaterOrEqual(t, diversity, 0.0)
-	assert.Zero(t, counter.generateCalls)
-}
-
 func TestSetProgressReporter(t *testing.T) {
 	// Set up mock LLM
 	mockLLM := &testutil.MockLLM{}
@@ -3725,7 +2174,7 @@ func TestEvaluateCandidateWithAdapterRunsExamplesConcurrently(t *testing.T) {
 				q := fmt.Sprintf("question-%d", i)
 				examples = append(examples, core.Example{Inputs: map[string]any{"q": q}, Outputs: map[string]any{"output": q}})
 			}
-			adapter := gepa.newEvaluationAdapterForExamples(program, examples, exactOutputMetric)
+			adapter := newGEPAScorerAdapter(program, examples, core.MetricScorer(exactOutputMetric), false)
 			candidate := &GEPACandidate{ID: "candidate", ModuleName: "alpha", Instruction: "alpha"}
 
 			evaluation := gepa.evaluateCandidateWithAdapter(gepa.withGEPAState(context.Background()), candidate, adapter)

@@ -42,8 +42,7 @@ go run main.go -api-key $GEMINI_API_KEY
 ```
 
 **Expected Output:**
-- Multi-objective optimization results
-- Pareto archive analysis
+- Number of candidates on the validation frontier
 - Test performance with F1 scoring
 
 ## 🎯 Key Results Reproduced
@@ -56,7 +55,7 @@ go run main.go -api-key $GEMINI_API_KEY
 ### ✅ Performance Claims
 - **>10% improvement** over baseline methods
 - **35x efficiency** compared to traditional RL approaches
-- **Multi-objective optimization** with Pareto archive
+- **Pareto selection** based on per-example validation scores
 
 ### ✅ Technical Innovations
 - **LLM-based reflection** every 2 generations
@@ -70,7 +69,6 @@ go run main.go -api-key $GEMINI_API_KEY
 | 35x efficiency vs GRPO | ✅ Validated | ~60-80 rollouts vs 2000+ |
 | >10% performance improvement | ✅ Validated | F1 score improvements shown |
 | Sophisticated prompt evolution | ✅ Validated | Figure 2 reproduction |
-| Multi-objective optimization | ✅ Validated | Pareto archive with elite solutions |
 
 ## 🔧 Configuration Notes
 

@@ -1,48 +1,15 @@
 package optimizers
 
 import (
-	"context"
-	"math"
 	"strings"
 	"time"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 )
 
-type CandidateCaseObservation struct {
-	Score             float64
-	Passed            bool
-	LatencyMS         float64
-	TotalTokens       int64
-	ToolCalls         int
-	RobustnessFailure bool
-}
-
 // CurrentPopulation returns the latest GEPA population.
 func (g *GEPA) CurrentPopulation() *Population {
 	return g.getCurrentPopulation()
-}
-
-// SetCurrentMultiObjectiveFitnessMap records the current generation's multi-objective fitness map.
-func (g *GEPA) SetCurrentMultiObjectiveFitnessMap(fitnessMap map[string]*MultiObjectiveFitness) {
-	g.setCurrentMultiObjectiveFitnessMap(fitnessMap)
-}
-
-// UpdateBestCandidate records a new best candidate if it improves the optimizer state.
-func (g *GEPA) UpdateBestCandidate(candidate *GEPACandidate) {
-	g.updateBestCandidate(candidate)
-}
-
-// EvolveCurrentPopulation advances GEPA by one candidate-update step on the
-// current population snapshot. Agent orchestration still decides how often to
-// re-evaluate and reflect around those updates.
-func (g *GEPA) EvolveCurrentPopulation(ctx context.Context) error {
-	return g.evolvePopulation(ctx)
-}
-
-// ReflectCurrentPopulation runs GEPA's current reflection logic for the given generation.
-func (g *GEPA) ReflectCurrentPopulation(ctx context.Context, generation int) error {
-	return g.performReflection(ctx, generation)
 }
 
 // HasConverged returns whether GEPA's convergence criteria have been met.
@@ -65,191 +32,21 @@ func (g *GEPA) candidateFromSeed(seed *GEPACandidate, instruction string, genera
 	}
 }
 
-func (g *GEPA) ensureCandidateMetrics(candidateID string) {
-	g.state.mu.Lock()
-	defer g.state.mu.Unlock()
-
-	if _, exists := g.state.CandidateMetrics[candidateID]; exists {
-		return
+// metricsFor requires the state write lock.
+func (s *GEPAState) metricsFor(id string) *CandidateMetrics {
+	if s.CandidateMetrics[id] == nil {
+		s.CandidateMetrics[id] = &CandidateMetrics{}
 	}
-
-	g.state.CandidateMetrics[candidateID] = &CandidateMetrics{
-		TotalEvaluations: 0,
-		SuccessCount:     0,
-		AverageFitness:   0.0,
-		BestFitness:      0.0,
-		ExecutionTimes:   make([]time.Duration, 0),
-		ErrorCounts:      make(map[string]int),
-		Metadata:         make(map[string]any),
-	}
+	return s.CandidateMetrics[id]
 }
 
-// RecordCandidateFitness updates the stored fitness/metadata for a candidate.
-func (s *GEPAState) RecordCandidateFitness(candidate *GEPACandidate, fitness *MultiObjectiveFitness, averageScore float64) {
-	if s == nil || candidate == nil || fitness == nil {
-		return
-	}
-
+func (s *GEPAState) recordCandidateFitness(candidate *GEPACandidate) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	metrics, exists := s.CandidateMetrics[candidate.ID]
-	if !exists {
-		metrics = &CandidateMetrics{
-			ExecutionTimes: make([]time.Duration, 0),
-			ErrorCounts:    make(map[string]int),
-			Metadata:       make(map[string]any),
-		}
-		s.CandidateMetrics[candidate.ID] = metrics
-	}
-	if metrics.Metadata == nil {
-		metrics.Metadata = make(map[string]any)
-	}
-
-	metrics.AverageFitness = averageScore
-	if averageScore > metrics.BestFitness {
-		metrics.BestFitness = averageScore
-	}
-	metrics.Metadata["multi_objective_fitness"] = fitness
-	metrics.Metadata["average_score"] = averageScore
-}
-
-// BeginCandidateCaseRecording resets the per-example observation buffer for a
-// candidate so aggregate fitness can be derived from the current evaluation
-// batch only.
-func (s *GEPAState) BeginCandidateCaseRecording(candidateID string) {
-	if s == nil || strings.TrimSpace(candidateID) == "" {
-		return
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.candidateCaseObservations == nil {
-		s.candidateCaseObservations = make(map[string][]CandidateCaseObservation)
-	}
-	s.candidateCaseObservations[candidateID] = nil
-}
-
-// RecordCandidateCaseObservation stores one example-level observation for the
-// currently evaluated candidate without overwriting aggregate candidate fitness.
-func (s *GEPAState) RecordCandidateCaseObservation(candidateID string, observation CandidateCaseObservation) {
-	if s == nil || strings.TrimSpace(candidateID) == "" {
-		return
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.candidateCaseObservations == nil {
-		s.candidateCaseObservations = make(map[string][]CandidateCaseObservation)
-	}
-	s.candidateCaseObservations[candidateID] = append(s.candidateCaseObservations[candidateID], observation)
-}
-
-// FinalizeCandidateCaseFitness derives aggregate multi-objective fitness from
-// the per-example observations recorded for a candidate and persists it once.
-func (s *GEPAState) FinalizeCandidateCaseFitness(candidate *GEPACandidate, averageScore float64) *MultiObjectiveFitness {
-	if s == nil || candidate == nil {
-		return nil
-	}
-
-	s.mu.Lock()
-	observations := append([]CandidateCaseObservation(nil), s.candidateCaseObservations[candidate.ID]...)
-	delete(s.candidateCaseObservations, candidate.ID)
-	s.mu.Unlock()
-
-	if len(observations) == 0 {
-		return nil
-	}
-
-	fitness := buildCandidateCaseFitness(observations, averageScore)
-	s.RecordCandidateFitness(candidate, fitness, averageScore)
-	return fitness
-}
-
-func buildCandidateCaseFitness(observations []CandidateCaseObservation, averageScore float64) *MultiObjectiveFitness {
-	fitness := &MultiObjectiveFitness{}
-	if len(observations) == 0 {
-		return fitness
-	}
-
-	total := float64(len(observations))
-	passed := 0
-	robustFailures := 0
-	totalEfficiency := 0.0
-	for _, observation := range observations {
-		if observation.Passed {
-			passed++
-		}
-		if observation.RobustnessFailure {
-			robustFailures++
-		}
-		totalEfficiency += candidateCaseEfficiency(observation)
-	}
-
-	fitness.SuccessRate = float64(passed) / total
-	fitness.OutputQuality = clampUnit(averageScore)
-	fitness.Efficiency = clampUnit(totalEfficiency / total)
-	fitness.Robustness = clampUnit(1.0 - float64(robustFailures)/total)
-	fitness.Generalization = clampUnit(candidateCaseConsistency(observations))
-	// These remain neutral placeholders until GEPA computes true
-	// cross-candidate diversity and innovation signals for agent artifacts.
-	fitness.Diversity = 0.5
-	fitness.Innovation = 0.5
-	fitness.WeightedScore = fitness.ComputeWeightedScore(DefaultMultiObjectiveWeights())
-	return fitness
-}
-
-func candidateCaseEfficiency(observation CandidateCaseObservation) float64 {
-	if observation.Score <= 0 {
-		return 0
-	}
-
-	components := make([]float64, 0, 3)
-	if observation.LatencyMS >= 0 {
-		components = append(components, 1.0/(1.0+observation.LatencyMS/1000.0))
-	}
-	if observation.TotalTokens > 0 {
-		components = append(components, 1.0/(1.0+float64(observation.TotalTokens)/1000.0))
-	}
-	if observation.ToolCalls >= 0 {
-		components = append(components, 1.0/(1.0+float64(observation.ToolCalls)))
-	}
-	if len(components) == 0 {
-		return 1.0
-	}
-
-	sum := 0.0
-	for _, component := range components {
-		sum += component
-	}
-	return sum / float64(len(components))
-}
-
-func candidateCaseConsistency(observations []CandidateCaseObservation) float64 {
-	if len(observations) == 0 {
-		return 0
-	}
-	if len(observations) == 1 {
-		return clampUnit(observations[0].Score)
-	}
-
-	mean := 0.0
-	for _, observation := range observations {
-		mean += observation.Score
-	}
-	mean /= float64(len(observations))
-
-	variance := 0.0
-	for _, observation := range observations {
-		diff := observation.Score - mean
-		variance += diff * diff
-	}
-	variance /= float64(len(observations))
-	return clampUnit(1.0 - variance)
-}
-
-func clampUnit(value float64) float64 {
-	return math.Max(0, math.Min(1, value))
+	metrics := s.metricsFor(candidate.ID)
+	metrics.AverageFitness = candidate.Fitness
+	metrics.BestFitness = max(metrics.BestFitness, candidate.Fitness)
 }
 
 // CloneCandidate returns a deep copy of the candidate so callers can evaluate

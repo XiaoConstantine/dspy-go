@@ -164,7 +164,7 @@ func (g *GEPA) proposeFromMinibatch(ctx context.Context, parent *GEPACandidate, 
 	}
 	focused := g.prepareCandidateForComponentUpdate(parent, moduleNames[0])
 	focused.Fitness = evaluation.AverageScore
-	prompt := g.buildReflectionMutationPrompt(focused, parent.ID, &ReflectionResult{}, evaluation)
+	prompt := g.buildReflectionMutationPrompt(focused, evaluation)
 	if len(moduleNames) > 1 {
 		instructions := make(map[string]string, len(moduleNames))
 		for _, name := range moduleNames {
@@ -234,6 +234,5 @@ func (g *GEPA) proposeFromMinibatch(ctx context.Context, parent *GEPACandidate, 
 	g.state.ReflectionHistory = append(g.state.ReflectionHistory, &ReflectionResult{
 		CandidateID: parent.ID, Suggestions: []string{response.Content}, Timestamp: time.Now(),
 	})
-	g.ensureCandidateMetrics(child.ID)
 	return child
 }

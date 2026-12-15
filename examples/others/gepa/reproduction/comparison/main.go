@@ -29,7 +29,6 @@ type ComparisonResults struct {
 	Generations       int
 	ConvergedEarly    bool
 	BestPrompt        string
-	ParetoArchiveSize int
 }
 
 // answerTokens lowercases an answer and drops punctuation and symbols before
@@ -90,15 +89,7 @@ func createHotpotQAProgram() (core.Program, *core.Signature, func(map[string]any
 	// Use native JSON structured output for reliable multi-field extraction
 	module := modules.NewChainOfThought(signature).WithStructuredOutput()
 
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"reasoner": module},
-		func(bound map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			module := bound["reasoner"]
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return module.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("reasoner", module)
 
 	// F1 metric function
 	metricFunc := func(expected, actual map[string]any) float64 {
@@ -208,9 +199,6 @@ func runGEPAExperiment(ctx context.Context, logger *logging.Logger, trainExample
 	// Evaluate on test set
 	testScore := evaluateProgram(ctx, optimizedProgram, testExamples, metricFunc, 50)
 
-	// Get Pareto archive size - fix the access method
-	paretoArchiveSize := len(state.ParetoArchive)
-
 	results := &ComparisonResults{
 		OptimizerName:     "GEPA",
 		F1Score:           testScore,
@@ -221,7 +209,6 @@ func runGEPAExperiment(ctx context.Context, logger *logging.Logger, trainExample
 		Generations:       state.CurrentGeneration,
 		ConvergedEarly:    state.CurrentGeneration < config.MaxGenerations,
 		BestPrompt:        "",
-		ParetoArchiveSize: paretoArchiveSize,
 	}
 
 	if state.BestCandidate != nil {
@@ -283,7 +270,6 @@ func runMIPROExperiment(ctx context.Context, logger *logging.Logger, trainExampl
 		Generations:       10,    // Based on num_trials
 		ConvergedEarly:    false, // MIPRO runs all trials
 		BestPrompt:        "MIPRO optimized prompt (internal)",
-		ParetoArchiveSize: 0, // MIPRO doesn't use Pareto archive
 	}
 
 	logger.Info(ctx, "✅ MIPRO completed: F1=%.4f, Est. Rollouts=%d, Duration=%v", testScore, estimatedRollouts, duration)
@@ -379,17 +365,6 @@ func displayComparisonResults(ctx context.Context, logger *logging.Logger, gepaR
 		logger.Info(ctx, "   ✅ GEPA achieves performance improvement (%.1f%%)", performanceGain)
 	} else {
 		logger.Info(ctx, "   ⚠️ MIPRO performed better in this run")
-	}
-	logger.Info(ctx, "")
-
-	// Multi-objective analysis
-	logger.Info(ctx, "🎯 Multi-Objective Analysis:")
-	logger.Info(ctx, "   GEPA Pareto Archive: %d elite solutions", gepaResults.ParetoArchiveSize)
-	logger.Info(ctx, "   MIPRO Archive: %d (single-objective)", miproResults.ParetoArchiveSize)
-	if gepaResults.ParetoArchiveSize > 0 {
-		logger.Info(ctx, "   ✅ GEPA provides diverse solution trade-offs")
-	} else {
-		logger.Info(ctx, "   ⚠️ GEPA Pareto archive was empty in this run")
 	}
 	logger.Info(ctx, "")
 

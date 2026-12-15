@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"slices"
@@ -17,7 +18,6 @@ import (
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/logging"
 	"github.com/XiaoConstantine/dspy-go/pkg/utils"
-	"github.com/sourcegraph/conc/pool"
 )
 
 // Context keys for GEPA state management.
@@ -72,9 +72,6 @@ type GEPAConfig struct {
 	MaxGenerations int     `json:"max_generations"` // Safety cap including seed validation; default: 1000; 0 disables.
 	MutationRate   float64 `json:"mutation_rate"`   // Per-selected-component proposal probability; default: 1.0
 
-	// Reflection parameters
-	ReflectionDepth int `json:"reflection_depth"` // No effect on Compile, which makes one reflection call per proposal. Default: 3
-
 	// Selection parameters
 	TournamentSize     int    `json:"tournament_size"`     // Default: 3
 	SelectionStrategy  string `json:"selection_strategy"`  // Default: "adaptive_pareto"; both Pareto strategies sample per-example metric winners
@@ -116,7 +113,6 @@ func DefaultGEPAConfig() *GEPAConfig {
 		EvalPolicy:           DefaultEvalPolicy(),
 		MaxGenerations:       1000,
 		MutationRate:         1.0, // The single-candidate loop should attempt an update on every iteration
-		ReflectionDepth:      3,
 		TournamentSize:       3,
 		SelectionStrategy:    "adaptive_pareto", // Sample per-example metric winners by coverage
 		ComponentSelection:   componentSelectionRoundRobin,
@@ -228,8 +224,8 @@ func componentTextsFromProgram(program core.Program) map[string]string {
 	}
 
 	componentTexts := make(map[string]string, len(program.Modules))
-	for moduleName, module := range program.Modules {
-		componentTexts[moduleName] = module.GetSignature().Instruction
+	for _, target := range instructionTargets(program) {
+		componentTexts[target.name] = target.GetSignature().Instruction
 	}
 
 	return componentTexts
@@ -273,48 +269,25 @@ type ExecutionTrace struct {
 	ContextData map[string]any `json:"context_data"`
 }
 
-// ExecutionPatterns represents analyzed patterns from execution traces.
-type ExecutionPatterns struct {
-	SuccessRate         float64        `json:"success_rate"`
-	SuccessCount        int            `json:"success_count"`
-	TotalExecutions     int            `json:"total_executions"`
-	AverageResponseTime time.Duration  `json:"average_response_time"`
-	CommonFailures      []string       `json:"common_failures"`
-	QualityIndicators   []string       `json:"quality_indicators"`
-	RichTraceEvidence   []string       `json:"rich_trace_evidence"`
-	ErrorDistribution   map[string]int `json:"error_distribution"`
-	PerformanceTrends   []float64      `json:"performance_trends"`
-}
-
 // ReflectionResult contains the results of reflecting on a prompt candidate.
 type ReflectionResult struct {
-	CandidateID     string    `json:"candidate_id"`
-	Strengths       []string  `json:"strengths"`
-	Weaknesses      []string  `json:"weaknesses"`
-	Suggestions     []string  `json:"suggestions"`
-	ConfidenceScore float64   `json:"confidence_score"`
-	Timestamp       time.Time `json:"timestamp"`
-	ReflectionDepth int       `json:"reflection_depth"`
+	CandidateID string    `json:"candidate_id"`
+	Suggestions []string  `json:"suggestions"`
+	Timestamp   time.Time `json:"timestamp"`
 }
 
 // ConvergenceStatus tracks convergence indicators for the optimization.
 type ConvergenceStatus struct {
-	StagnationCount                int     `json:"stagnation_count"`
-	PrematureConvergenceRisk       string  `json:"premature_convergence_risk"`
-	ExplorationExploitationBalance string  `json:"exploration_exploitation_balance"`
-	DiversityIndex                 float64 `json:"diversity_index"`
-	IsConverged                    bool    `json:"is_converged"`
+	StagnationCount int  `json:"stagnation_count"`
+	IsConverged     bool `json:"is_converged"`
 }
 
 // CandidateMetrics tracks detailed metrics for each candidate.
 type CandidateMetrics struct {
-	TotalEvaluations int             `json:"total_evaluations"`
-	SuccessCount     int             `json:"success_count"`
-	AverageFitness   float64         `json:"average_fitness"`
-	BestFitness      float64         `json:"best_fitness"`
-	ExecutionTimes   []time.Duration `json:"execution_times"`
-	ErrorCounts      map[string]int  `json:"error_counts"`
-	Metadata         map[string]any  `json:"metadata"`
+	TotalEvaluations int     `json:"total_evaluations"`
+	SuccessCount     int     `json:"success_count"`
+	AverageFitness   float64 `json:"average_fitness"`
+	BestFitness      float64 `json:"best_fitness"`
 }
 
 // gepaValidationFrontierEntry records the tied-best validation-frontier
@@ -331,37 +304,29 @@ type gepaValidationFrontierEntry struct {
 
 // GEPAState tracks the complete state of GEPA optimization.
 type GEPAState struct {
-	CurrentGeneration         int                                  `json:"current_generation"`
-	BestCandidate             *GEPACandidate                       `json:"best_candidate"`
-	BestFitness               float64                              `json:"best_fitness"`
-	BestValidationCandidate   *GEPACandidate                       `json:"best_validation_candidate,omitempty"`
-	BestValidationFitness     float64                              `json:"best_validation_fitness"`
-	PopulationHistory         []*Population                        `json:"population_history"`
-	ReflectionHistory         []*ReflectionResult                  `json:"reflection_history"`
-	ConvergenceStatus         *ConvergenceStatus                   `json:"convergence_status"`
-	StartTime                 time.Time                            `json:"start_time"`
-	LastImprovement           time.Time                            `json:"last_improvement"`
-	LastValidatedGeneration   int                                  `json:"last_validated_generation"`
-	ExecutionTraces           map[string][]ExecutionTrace          `json:"execution_traces"`
-	CandidateMetrics          map[string]*CandidateMetrics         `json:"candidate_metrics"`
-	MultiObjectiveFitnessMap  map[string]*MultiObjectiveFitness    `json:"multi_objective_fitness_map"`
-	ValidationFrontier        map[int]*gepaValidationFrontierEntry `json:"validation_frontier,omitempty"`
-	ValidationCoverage        map[string]int                       `json:"validation_coverage,omitempty"`
-	MergeInvocations          int                                  `json:"merge_invocations,omitempty"`
-	PerformedMerges           map[string]bool                      `json:"performed_merges,omitempty"`
-	MetricCalls               int                                  `json:"metric_calls,omitempty"`
-	StopReason                string                               `json:"stop_reason,omitempty"`
-	StopMetadata              map[string]any                       `json:"stop_metadata,omitempty"`
-	candidateReflections      map[string]*ReflectionResult
-	candidateEvaluations      map[string]*gepaCandidateEvaluation
-	candidateValidationEvals  map[string]*gepaCandidateEvaluation
-	evaluationCaseCache       map[string]*gepaCachedEvaluationCase
-	candidateCaseObservations map[string][]CandidateCaseObservation
-
-	// Pareto archive for elite solution management
-	ParetoArchive     []*GEPACandidate                  `json:"pareto_archive"`
-	ArchiveFitnessMap map[string]*MultiObjectiveFitness `json:"archive_fitness_map"`
-	MaxArchiveSize    int                               `json:"max_archive_size"`
+	CurrentGeneration        int                                  `json:"current_generation"`
+	BestCandidate            *GEPACandidate                       `json:"best_candidate"`
+	BestFitness              float64                              `json:"best_fitness"`
+	BestValidationCandidate  *GEPACandidate                       `json:"best_validation_candidate,omitempty"`
+	BestValidationFitness    float64                              `json:"best_validation_fitness"`
+	PopulationHistory        []*Population                        `json:"population_history"`
+	ReflectionHistory        []*ReflectionResult                  `json:"reflection_history"`
+	ConvergenceStatus        *ConvergenceStatus                   `json:"convergence_status"`
+	StartTime                time.Time                            `json:"start_time"`
+	LastImprovement          time.Time                            `json:"last_improvement"`
+	LastValidatedGeneration  int                                  `json:"last_validated_generation"`
+	ExecutionTraces          map[string][]ExecutionTrace          `json:"-"` // Live evidence, never restored from checkpoints.
+	CandidateMetrics         map[string]*CandidateMetrics         `json:"candidate_metrics"`
+	ValidationFrontier       map[int]*gepaValidationFrontierEntry `json:"validation_frontier,omitempty"`
+	ValidationCoverage       map[string]int                       `json:"validation_coverage,omitempty"`
+	MergeInvocations         int                                  `json:"merge_invocations,omitempty"`
+	PerformedMerges          map[string]bool                      `json:"performed_merges,omitempty"`
+	MetricCalls              int                                  `json:"metric_calls,omitempty"`
+	StopReason               string                               `json:"stop_reason,omitempty"`
+	StopMetadata             map[string]any                       `json:"stop_metadata,omitempty"`
+	candidateEvaluations     map[string]*gepaCandidateEvaluation
+	candidateValidationEvals map[string]*gepaCandidateEvaluation
+	evaluationCaseCache      map[string]*gepaEvaluationCase
 
 	mu sync.RWMutex
 }
@@ -369,35 +334,23 @@ type GEPAState struct {
 // NewGEPAState creates a new GEPA optimization state.
 func NewGEPAState() *GEPAState {
 	return &GEPAState{
-		CurrentGeneration:         0,
-		BestFitness:               0.0,
-		BestValidationFitness:     math.Inf(-1),
-		PopulationHistory:         make([]*Population, 0),
-		ReflectionHistory:         make([]*ReflectionResult, 0),
-		StartTime:                 time.Now(),
-		LastImprovement:           time.Now(),
-		LastValidatedGeneration:   -1,
-		ExecutionTraces:           make(map[string][]ExecutionTrace),
-		CandidateMetrics:          make(map[string]*CandidateMetrics),
-		MultiObjectiveFitnessMap:  make(map[string]*MultiObjectiveFitness),
-		ValidationFrontier:        make(map[int]*gepaValidationFrontierEntry),
-		ValidationCoverage:        make(map[string]int),
-		PerformedMerges:           make(map[string]bool),
-		candidateReflections:      make(map[string]*ReflectionResult),
-		candidateEvaluations:      make(map[string]*gepaCandidateEvaluation),
-		candidateValidationEvals:  make(map[string]*gepaCandidateEvaluation),
-		evaluationCaseCache:       make(map[string]*gepaCachedEvaluationCase),
-		candidateCaseObservations: make(map[string][]CandidateCaseObservation),
-		ParetoArchive:             make([]*GEPACandidate, 0),
-		ArchiveFitnessMap:         make(map[string]*MultiObjectiveFitness),
-		MaxArchiveSize:            50, // Configurable archive size
-		ConvergenceStatus: &ConvergenceStatus{
-			StagnationCount:                0,
-			PrematureConvergenceRisk:       "low",
-			ExplorationExploitationBalance: "balanced",
-			DiversityIndex:                 1.0,
-			IsConverged:                    false,
-		},
+		CurrentGeneration:        0,
+		BestFitness:              0.0,
+		BestValidationFitness:    math.Inf(-1),
+		PopulationHistory:        make([]*Population, 0),
+		ReflectionHistory:        make([]*ReflectionResult, 0),
+		StartTime:                time.Now(),
+		LastImprovement:          time.Now(),
+		LastValidatedGeneration:  -1,
+		ExecutionTraces:          make(map[string][]ExecutionTrace),
+		CandidateMetrics:         make(map[string]*CandidateMetrics),
+		ValidationFrontier:       make(map[int]*gepaValidationFrontierEntry),
+		ValidationCoverage:       make(map[string]int),
+		PerformedMerges:          make(map[string]bool),
+		candidateEvaluations:     make(map[string]*gepaCandidateEvaluation),
+		candidateValidationEvals: make(map[string]*gepaCandidateEvaluation),
+		evaluationCaseCache:      make(map[string]*gepaEvaluationCase),
+		ConvergenceStatus:        &ConvergenceStatus{},
 	}
 }
 
@@ -410,29 +363,10 @@ func (s *GEPAState) AddTrace(trace *ExecutionTrace) {
 	key := fmt.Sprintf("%s-%s", trace.CandidateID, trace.ModuleName)
 	s.ExecutionTraces[key] = append(s.ExecutionTraces[key], *trace)
 
-	// Update candidate metrics
-	if _, exists := s.CandidateMetrics[trace.CandidateID]; !exists {
-		s.CandidateMetrics[trace.CandidateID] = &CandidateMetrics{
-			TotalEvaluations: 0,
-			SuccessCount:     0,
-			AverageFitness:   0.0,
-			BestFitness:      0.0,
-			ExecutionTimes:   make([]time.Duration, 0),
-			ErrorCounts:      make(map[string]int),
-			Metadata:         make(map[string]any),
-		}
-	}
-
-	metrics := s.CandidateMetrics[trace.CandidateID]
+	metrics := s.metricsFor(trace.CandidateID)
 	metrics.TotalEvaluations++
 	if trace.Success {
 		metrics.SuccessCount++
-	}
-	metrics.ExecutionTimes = append(metrics.ExecutionTimes, trace.Duration)
-
-	if trace.Error != nil {
-		errorType := trace.Error.Error()
-		metrics.ErrorCounts[errorType]++
 	}
 }
 
@@ -459,54 +393,6 @@ func (s *GEPAState) GetTracesForCandidate(candidateID string) []ExecutionTrace {
 	}
 
 	return traces
-}
-
-// SetCandidateReflections replaces the latest candidate reflection cache for the
-// current generation. Proposal generation consumes this to turn reflection into
-// concrete instruction updates without re-running reflection.
-func (s *GEPAState) SetCandidateReflections(reflections map[string]*ReflectionResult) {
-	if s == nil {
-		return
-	}
-
-	cloned := make(map[string]*ReflectionResult, len(reflections))
-	for candidateID, reflection := range reflections {
-		cloned[candidateID] = cloneReflectionResult(reflection)
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.candidateReflections = cloned
-}
-
-// GetCandidateReflection returns the cached reflection for a candidate from the
-// latest reflected generation.
-func (s *GEPAState) GetCandidateReflection(candidateID string) *ReflectionResult {
-	if s == nil {
-		return nil
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return cloneReflectionResult(s.candidateReflections[candidateID])
-}
-
-// SetCandidateEvaluations replaces the latest candidate evaluation cache for the
-// current generation. Reflection consumes this to build example-grounded
-// prompts without re-running candidate evaluation.
-func (s *GEPAState) SetCandidateEvaluations(evaluations map[string]*gepaCandidateEvaluation) {
-	if s == nil {
-		return
-	}
-
-	cloned := make(map[string]*gepaCandidateEvaluation, len(evaluations))
-	for candidateID, evaluation := range evaluations {
-		cloned[candidateID] = cloneGEPACandidateEvaluation(evaluation)
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.candidateEvaluations = cloned
 }
 
 // GetCandidateEvaluation returns the cached evaluation for a candidate from the
@@ -582,10 +468,10 @@ func (s *GEPAState) ResetEvaluationCaseCache() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.evaluationCaseCache = make(map[string]*gepaCachedEvaluationCase)
+	s.evaluationCaseCache = make(map[string]*gepaEvaluationCase)
 }
 
-func (s *GEPAState) GetEvaluationCaseCache(key string) *gepaCachedEvaluationCase {
+func (s *GEPAState) GetEvaluationCaseCache(key string) *gepaEvaluationCase {
 	if s == nil || strings.TrimSpace(key) == "" {
 		return nil
 	}
@@ -595,7 +481,7 @@ func (s *GEPAState) GetEvaluationCaseCache(key string) *gepaCachedEvaluationCase
 	return cloneCachedEvaluationCase(s.evaluationCaseCache[key])
 }
 
-func (s *GEPAState) UpsertEvaluationCaseCache(key string, cached *gepaCachedEvaluationCase) {
+func (s *GEPAState) UpsertEvaluationCaseCache(key string, cached *gepaEvaluationCase) {
 	if s == nil || strings.TrimSpace(key) == "" || cached == nil {
 		return
 	}
@@ -604,7 +490,7 @@ func (s *GEPAState) UpsertEvaluationCaseCache(key string, cached *gepaCachedEval
 	defer s.mu.Unlock()
 
 	if s.evaluationCaseCache == nil {
-		s.evaluationCaseCache = make(map[string]*gepaCachedEvaluationCase)
+		s.evaluationCaseCache = make(map[string]*gepaEvaluationCase)
 	}
 	s.evaluationCaseCache[key] = cloneCachedEvaluationCase(cached)
 }
@@ -743,113 +629,13 @@ func (s *GEPAState) UpsertCandidateEvaluation(candidateID string, evaluation *ge
 	s.candidateEvaluations[candidateID] = cloneGEPACandidateEvaluation(evaluation)
 }
 
-// UpdateParetoArchive retains per-example metric winners across generations.
-// fitnessMap is retained for compatibility as diagnostic data only; archive
-// membership requires cached candidate evaluations and never uses these vectors.
-func (s *GEPAState) UpdateParetoArchive(candidates []*GEPACandidate, fitnessMap map[string]*MultiObjectiveFitness) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	combined := make(map[string]*GEPACandidate, len(s.ParetoArchive)+len(candidates))
-	combinedFitness := make(map[string]*MultiObjectiveFitness)
-	evaluations := make(map[string]*gepaCandidateEvaluation)
-	for _, group := range [][]*GEPACandidate{s.ParetoArchive, candidates} {
-		for _, candidate := range group {
-			if candidate == nil || s.candidateEvaluations[candidate.ID] == nil {
-				continue
-			}
-			combined[candidate.ID] = candidate
-			evaluations[candidate.ID] = s.candidateEvaluations[candidate.ID]
-			if fitness := fitnessMap[candidate.ID]; fitness != nil {
-				combinedFitness[candidate.ID] = fitness
-			} else if fitness := s.ArchiveFitnessMap[candidate.ID]; fitness != nil {
-				combinedFitness[candidate.ID] = fitness
-			}
-		}
-	}
-	_, coverage := buildValidationFrontier(evaluations)
-	archive := make([]*GEPACandidate, 0, len(coverage))
-	for id := range coverage {
-		archive = append(archive, combined[id])
-	}
-	sort.Slice(archive, func(i, j int) bool {
-		left, right := archive[i].ID, archive[j].ID
-		if coverage[left] != coverage[right] {
-			return coverage[left] > coverage[right]
-		}
-		if evaluations[left].AverageScore != evaluations[right].AverageScore {
-			return evaluations[left].AverageScore > evaluations[right].AverageScore
-		}
-		return left < right
-	})
-	if len(archive) > s.MaxArchiveSize {
-		archive = archive[:max(0, s.MaxArchiveSize)]
-	}
-	s.ParetoArchive = archive
-	s.ArchiveFitnessMap = make(map[string]*MultiObjectiveFitness)
-	for _, candidate := range archive {
-		if fitness := combinedFitness[candidate.ID]; fitness != nil {
-			s.ArchiveFitnessMap[candidate.ID] = fitness
-		}
-	}
-}
-
-// GetParetoArchive returns the current Pareto archive of elite solutions.
-func (s *GEPAState) GetParetoArchive() []*GEPACandidate {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	archive := make([]*GEPACandidate, len(s.ParetoArchive))
-	copy(archive, s.ParetoArchive)
-	return archive
-}
-
-// PerformanceLogger tracks performance metrics for GEPA optimization.
-type PerformanceLogger struct {
-	metrics        map[string]*CandidateMetrics
-	contextMetrics map[string]*ContextPerformanceMetrics
-	mu             sync.RWMutex
-}
-
-// NewPerformanceLogger creates a new performance logger.
-func NewPerformanceLogger() *PerformanceLogger {
-	return &PerformanceLogger{
-		metrics:        make(map[string]*CandidateMetrics),
-		contextMetrics: make(map[string]*ContextPerformanceMetrics),
-	}
-}
-
-// LogCandidateMetrics logs metrics for a candidate.
-func (pl *PerformanceLogger) LogCandidateMetrics(candidateID string, metrics *CandidateMetrics) {
-	pl.mu.Lock()
-	defer pl.mu.Unlock()
-	pl.metrics[candidateID] = metrics
-}
-
-// GetCandidateMetrics retrieves metrics for a candidate.
-func (pl *PerformanceLogger) GetCandidateMetrics(candidateID string) *CandidateMetrics {
-	pl.mu.RLock()
-	defer pl.mu.RUnlock()
-	return pl.metrics[candidateID]
-}
-
 // GEPA represents the main GEPA optimizer.
 type GEPA struct {
 	config *GEPAConfig
 	state  *GEPAState
 
 	// LLMs
-	generationLLM core.PromptModel
 	reflectionLLM core.PromptModel
-
-	// Latest stable minibatch adapter from the current generation. Mutation
-	// proposals can use this to do candidate-level accept/reject before they
-	// enter the next generation.
-	evaluationAdapterMu     sync.RWMutex
-	latestEvaluationAdapter *gepaEvaluationAdapter
-
-	// Interceptor integration
-	interceptorChain *core.InterceptorChain
 
 	// Progress reporting
 	progressReporter core.ProgressReporter
@@ -889,32 +675,6 @@ type MultiObjectiveFitness struct {
 	WeightedScore float64 `json:"weighted_score"`
 }
 
-// ObjectiveValue returns the named objective value from the fitness vector.
-func (f *MultiObjectiveFitness) ObjectiveValue(objective string) float64 {
-	if f == nil {
-		return 0.0
-	}
-
-	switch objective {
-	case objectiveSuccess:
-		return f.SuccessRate
-	case objectiveQuality:
-		return f.OutputQuality
-	case objectiveEfficiency:
-		return f.Efficiency
-	case objectiveRobustness:
-		return f.Robustness
-	case objectiveGeneralization:
-		return f.Generalization
-	case objectiveDiversity:
-		return f.Diversity
-	case objectiveInnovation:
-		return f.Innovation
-	default:
-		return 0.0
-	}
-}
-
 // ComputeWeightedScore aggregates the objective vector using the supplied weights.
 func (f *MultiObjectiveFitness) ComputeWeightedScore(weights map[string]float64) float64 {
 	if weights == nil {
@@ -928,255 +688,6 @@ func (f *MultiObjectiveFitness) ComputeWeightedScore(weights map[string]float64)
 		f.Generalization*weights[objectiveGeneralization] +
 		f.Diversity*weights[objectiveDiversity] +
 		f.Innovation*weights[objectiveInnovation]
-}
-
-// ParetoFront represents a Pareto front for multi-objective optimization.
-type ParetoFront struct {
-	Candidates []*GEPACandidate `json:"candidates"`
-	Rank       int              `json:"rank"` // Pareto rank (1 = best front)
-	Size       int              `json:"size"`
-}
-
-// ContextAwarePerformanceTracker tracks performance metrics with context awareness.
-type ContextAwarePerformanceTracker struct {
-	// Performance metrics by context type
-	contextMetrics map[string]*ContextPerformanceMetrics
-
-	// Historical context patterns
-	contextPatterns map[string]*ContextPattern
-
-	// Context similarity analysis
-	contextSimilarity map[string]map[string]float64
-}
-
-// ContextPerformanceMetrics tracks performance within a specific context.
-type ContextPerformanceMetrics struct {
-	ContextType      string         `json:"context_type"`
-	ExecutionCount   int            `json:"execution_count"`
-	SuccessRate      float64        `json:"success_rate"`
-	AverageLatency   time.Duration  `json:"average_latency"`
-	QualityScore     float64        `json:"quality_score"`
-	ErrorPatterns    map[string]int `json:"error_patterns"`
-	PerformanceTrend []float64      `json:"performance_trend"`
-	LastUpdated      time.Time      `json:"last_updated"`
-	Metadata         map[string]any `json:"metadata"`
-}
-
-// ContextPattern represents learned patterns within execution contexts.
-type ContextPattern struct {
-	PatternID         string         `json:"pattern_id"`
-	ContextFeatures   map[string]any `json:"context_features"`
-	SuccessFactors    []string       `json:"success_factors"`
-	FailureFactors    []string       `json:"failure_factors"`
-	OptimalCandidates []string       `json:"optimal_candidates"`
-	Confidence        float64        `json:"confidence"`
-	LastUpdated       time.Time      `json:"last_updated"`
-}
-
-// PerformanceContext represents the context of a performance measurement.
-type PerformanceContext struct {
-	// Execution context
-	ExecutionID string `json:"execution_id"`
-	CandidateID string `json:"candidate_id"`
-	ModuleName  string `json:"module_name"`
-
-	// Input characteristics
-	InputTypes      []string `json:"input_types"`
-	InputSize       int      `json:"input_size"`
-	InputComplexity float64  `json:"input_complexity"`
-
-	// System context
-	SystemLoad      float64 `json:"system_load"`
-	MemoryUsage     float64 `json:"memory_usage"`
-	ConcurrentTasks int     `json:"concurrent_tasks"`
-
-	// Generation context
-	Generation        int     `json:"generation"`
-	PopulationSize    int     `json:"population_size"`
-	SelectionPressure float64 `json:"selection_pressure"`
-
-	// Temporal context
-	TimeOfDay      int    `json:"time_of_day"`     // Hour of day
-	ExecutionPhase string `json:"execution_phase"` // init, evolution, reflection
-
-	// Custom context data
-	CustomData map[string]any `json:"custom_data"`
-}
-
-// assessDiversityContribution evaluates how much a candidate contributes to population diversity.
-func (g *GEPA) assessDiversityContribution(candidateID string) float64 {
-	// Get current population
-	if len(g.state.PopulationHistory) == 0 {
-		return 1.0 // Maximum diversity for first generation
-	}
-
-	currentPop := g.state.PopulationHistory[len(g.state.PopulationHistory)-1]
-	if currentPop == nil || len(currentPop.Candidates) == 0 {
-		return 1.0
-	}
-
-	// Find the candidate
-	var targetCandidate *GEPACandidate
-	for _, candidate := range currentPop.Candidates {
-		if candidate.ID == candidateID {
-			targetCandidate = candidate
-			break
-		}
-	}
-
-	if targetCandidate == nil {
-		return 0.5
-	}
-
-	// Calculate diversity based on instruction uniqueness
-	uniqueness := 0.0
-	similarities := make([]float64, 0)
-
-	for _, other := range currentPop.Candidates {
-		if other.ID != candidateID {
-			similarity := g.calculateHotPathInstructionSimilarity(targetCandidate.Instruction, other.Instruction)
-			similarities = append(similarities, similarity)
-		}
-	}
-
-	if len(similarities) > 0 {
-		// Calculate average similarity
-		var sumSimilarity float64
-		for _, sim := range similarities {
-			sumSimilarity += sim
-		}
-		avgSimilarity := sumSimilarity / float64(len(similarities))
-		uniqueness = 1.0 - avgSimilarity // Higher uniqueness = lower average similarity
-	} else {
-		uniqueness = 1.0
-	}
-
-	return uniqueness
-}
-
-// calculateHotPathInstructionSimilarity keeps pairwise diversity loops off the LLM path.
-func (g *GEPA) calculateHotPathInstructionSimilarity(inst1, inst2 string) float64 {
-	return g.calculateLexicalSimilarity(inst1, inst2)
-}
-
-// calculateLexicalSimilarity provides enhanced word-based similarity as fallback.
-func (g *GEPA) calculateLexicalSimilarity(inst1, inst2 string) float64 {
-	if inst1 == inst2 {
-		return 1.0
-	}
-
-	words1 := strings.Fields(strings.ToLower(inst1))
-	words2 := strings.Fields(strings.ToLower(inst2))
-
-	if len(words1) == 0 && len(words2) == 0 {
-		return 1.0
-	}
-
-	if len(words1) == 0 || len(words2) == 0 {
-		return 0.0
-	}
-
-	// Enhanced similarity combining multiple metrics
-	jaccardSim := g.calculateJaccardSimilarity(words1, words2)
-	cosineSim := g.calculateCosineSimilarity(words1, words2)
-
-	// Weighted combination favoring cosine similarity for better semantic approximation
-	return 0.3*jaccardSim + 0.7*cosineSim
-}
-
-// calculateJaccardSimilarity computes Jaccard similarity coefficient.
-func (g *GEPA) calculateJaccardSimilarity(words1, words2 []string) float64 {
-	set1 := make(map[string]bool)
-	set2 := make(map[string]bool)
-
-	for _, word := range words1 {
-		set1[word] = true
-	}
-	for _, word := range words2 {
-		set2[word] = true
-	}
-
-	intersection := 0
-	for word := range set1 {
-		if set2[word] {
-			intersection++
-		}
-	}
-
-	union := len(set1) + len(set2) - intersection
-	if union == 0 {
-		return 1.0
-	}
-
-	return float64(intersection) / float64(union)
-}
-
-// calculateCosineSimilarity computes cosine similarity using word frequency vectors.
-func (g *GEPA) calculateCosineSimilarity(words1, words2 []string) float64 {
-	// Build vocabulary
-	vocab := make(map[string]int)
-	for _, word := range words1 {
-		if _, exists := vocab[word]; !exists {
-			vocab[word] = len(vocab)
-		}
-	}
-	for _, word := range words2 {
-		if _, exists := vocab[word]; !exists {
-			vocab[word] = len(vocab)
-		}
-	}
-
-	if len(vocab) == 0 {
-		return 1.0
-	}
-
-	// Create frequency vectors
-	vec1 := make([]float64, len(vocab))
-	vec2 := make([]float64, len(vocab))
-
-	for _, word := range words1 {
-		vec1[vocab[word]]++
-	}
-	for _, word := range words2 {
-		vec2[vocab[word]]++
-	}
-
-	// Compute cosine similarity
-	dotProduct := 0.0
-	norm1 := 0.0
-	norm2 := 0.0
-
-	for i := range vec1 {
-		dotProduct += vec1[i] * vec2[i]
-		norm1 += vec1[i] * vec1[i]
-		norm2 += vec2[i] * vec2[i]
-	}
-
-	if norm1 == 0.0 || norm2 == 0.0 {
-		return 0.0
-	}
-
-	return dotProduct / (math.Sqrt(norm1) * math.Sqrt(norm2))
-}
-
-// Context-Aware Performance Tracking Methods
-
-// NewContextAwarePerformanceTracker creates a new context-aware performance tracker.
-func NewContextAwarePerformanceTracker() *ContextAwarePerformanceTracker {
-	return &ContextAwarePerformanceTracker{
-		contextMetrics:    make(map[string]*ContextPerformanceMetrics),
-		contextPatterns:   make(map[string]*ContextPattern),
-		contextSimilarity: make(map[string]map[string]float64),
-	}
-}
-
-// ObjectiveStats represents statistical information for a single objective.
-type ObjectiveStats struct {
-	Mean   float64 `json:"mean"`
-	StdDev float64 `json:"std_dev"`
-	Min    float64 `json:"min"`
-	Max    float64 `json:"max"`
-	Range  float64 `json:"range"`
 }
 
 // NewGEPA creates a new GEPA optimizer with the given configuration.
@@ -1233,10 +744,6 @@ func NewGEPA(config *GEPAConfig) (*GEPA, error) {
 	if reflectionLLM == nil {
 		return nil, fmt.Errorf("no LLM available for GEPA reflection")
 	}
-	if generationLLM == nil {
-		generationLLM = reflectionLLM
-	}
-
 	// Initialize random number generator
 	seed := config.RandomSeed
 	if seed == 0 {
@@ -1244,19 +751,12 @@ func NewGEPA(config *GEPAConfig) (*GEPA, error) {
 	}
 	rng := rand.New(rand.NewSource(seed))
 
-	gepa := &GEPA{
-		config:           config,
-		state:            NewGEPAState(),
-		generationLLM:    generationLLM,
-		reflectionLLM:    reflectionLLM,
-		interceptorChain: core.NewInterceptorChain(),
-		rng:              rng,
-	}
-
-	// Set up interceptors
-	gepa.setupInterceptors()
-
-	return gepa, nil
+	return &GEPA{
+		config:        config,
+		state:         NewGEPAState(),
+		reflectionLLM: reflectionLLM,
+		rng:           rng,
+	}, nil
 }
 
 // SetProgressReporter sets a progress reporter for the optimizer.
@@ -1269,8 +769,9 @@ func (g *GEPA) GetOptimizationState() *GEPAState {
 	return g.state
 }
 
-// Compile implements the core.Optimizer interface for GEPA. Metric and
-// FeedbackEvaluator calls are serialized.
+// Compile optimizes the program's nested Predict instructions. For named
+// texts outside a program, use SearchTexts. Compile serializes metric and
+// FeedbackEvaluator calls.
 func (g *GEPA) Compile(ctx context.Context, program core.Program, dataset core.Dataset, metric core.Metric) (core.Program, error) {
 	return g.compile(ctx, program, dataset, core.MetricScorer(metric), false)
 }
@@ -1285,35 +786,62 @@ func (g *GEPA) CompileWithScorer(ctx context.Context, program core.Program, exam
 }
 
 func (g *GEPA) compile(ctx context.Context, program core.Program, dataset core.Dataset, scorer core.Scorer, concurrentScoring bool) (core.Program, error) {
-	if err := requireRebindableProgram(program); err != nil {
-		return program, err
-	}
-	ctx, span := core.StartSpan(ctx, "GEPA.Compile")
-	defer core.EndSpan(ctx)
-	_ = span // Suppress unused variable warning
-
-	logger := logging.GetLogger()
-	logger.Info(ctx, "Starting GEPA optimization with max_metric_calls=%d, max_generations=%d",
-		g.config.MaxMetricCalls,
-		g.config.MaxGenerations)
-	resumed, err := g.prepareRunState()
+	optimizedProgram, err := cloneForOptimization(program, predictorLeaves)
 	if err != nil {
 		return program, err
 	}
+	if scorer == nil {
+		return program, fmt.Errorf("optimizers: metric is required")
+	}
+	if err := g.startRun(); err != nil {
+		return program, err
+	}
+	trainDataset, validation, err := g.prepareOptimizationDatasets(dataset)
+	if err != nil {
+		return program, err
+	}
+	if trainDataset == nil {
+		return program, fmt.Errorf("optimizers: training dataset is required")
+	}
+	train, err := core.MaterializeDatasetContext(ctx, trainDataset)
+	if err != nil {
+		return program, err
+	}
+	g.installInterceptors(optimizedProgram)
+	adapter := newGEPAScorerAdapter(optimizedProgram, slices.Concat(train, validation), scorer, concurrentScoring)
+	if err := g.search(ctx, componentTextsFromProgram(optimizedProgram), adapter, len(train)); err != nil {
+		return program, err
+	}
+	// Keep the caller's interceptors, not the temporary GEPA trackers.
+	return g.applyBestCandidate(program), nil
+}
+
+func (g *GEPA) startRun() error {
+	if g.config.MaxGenerations <= 0 && g.config.MaxMetricCalls <= 0 {
+		return fmt.Errorf("optimizers: a metric budget or iteration limit is required")
+	}
+	resumed, err := g.prepareRunState()
+	if err != nil {
+		return err
+	}
 	if !resumed {
-		// Only an explicit checkpoint resumes a run. A reused optimizer must
-		// not apply the previous program's population to a new compilation.
 		g.state = NewGEPAState()
-		// A seed describes one compilation, as in upstream gepa: compiling
-		// again with the same inputs repeats the same run.
 		if g.config.RandomSeed != 0 {
 			g.rng = rand.New(rand.NewSource(g.config.RandomSeed))
 		}
 	}
 	g.state.ResetEvaluationCaseCache()
-	g.setLatestEvaluationAdapter(nil)
+	return nil
+}
 
-	// Initialize GEPA state in context
+func (g *GEPA) search(ctx context.Context, seed map[string]string, adapter *gepaEvaluationAdapter, trainCount int) error {
+	ctx, _ = core.StartSpan(ctx, "GEPA.Compile")
+	defer core.EndSpan(ctx)
+
+	logger := logging.GetLogger()
+	logger.Info(ctx, "Starting GEPA optimization with max_metric_calls=%d, max_generations=%d",
+		g.config.MaxMetricCalls,
+		g.config.MaxGenerations)
 	ctx = g.withGEPAState(ctx)
 
 	// A candidate evaluation that exceeds EvalPolicy.MaxErrors stops the run by
@@ -1323,65 +851,40 @@ func (g *GEPA) compile(ctx context.Context, program core.Program, dataset core.D
 	g.stopRun.Store(&stopRun)
 	defer g.stopRun.Store(nil)
 
-	// Install interceptors on the program
-	optimizedProgram := g.installInterceptors(program)
-	err = g.runIterativeOptimizationLoop(ctx, optimizedProgram, dataset, scorer, concurrentScoring)
+	train := adapter.withBatch(adapter.batch[:trainCount])
+	err := g.runIterativeOptimizationLoop(ctx, seed, train, adapter.batch[trainCount:])
 	var maxErrors *maxErrorsError
 	if errors.As(context.Cause(ctx), &maxErrors) {
-		return program, maxErrors
+		return maxErrors
 	}
 	if err != nil {
-		return program, err
+		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return program, err
+		return err
 	}
-
-	// Keep the caller's interceptors, not the temporary GEPA trackers.
-	finalProgram := g.applyBestCandidate(program)
-
-	// Log optimization results
 	g.logOptimizationResults(ctx)
-
-	return finalProgram, nil
+	return nil
 }
 
-func (g *GEPA) runIterativeOptimizationLoop(ctx context.Context, program core.Program, dataset core.Dataset, scorer core.Scorer, concurrentScoring bool) error {
-	if g.config.MaxGenerations <= 0 && g.config.MaxMetricCalls <= 0 {
-		return fmt.Errorf("optimizers: a metric budget or iteration limit is required")
-	}
-	if scorer == nil {
-		return fmt.Errorf("optimizers: metric is required")
-	}
-
-	trainDataset, validationExamples, err := g.prepareOptimizationDatasets(dataset)
-	if err != nil {
-		return err
-	}
-	if trainDataset == nil {
-		return fmt.Errorf("optimizers: training dataset is required")
-	}
-	trainExamples, err := core.MaterializeDatasetContext(ctx, trainDataset)
-	if err != nil {
-		return err
-	}
-	if len(trainExamples) == 0 {
+func (g *GEPA) runIterativeOptimizationLoop(ctx context.Context, seed map[string]string, train *gepaEvaluationAdapter, validation []gepaInput) error {
+	if len(train.batch) == 0 {
 		return fmt.Errorf("optimizers: training dataset must not be empty")
 	}
 	// A rotating minibatch is not a comparable all-time score. Without a
 	// holdout, use the complete training set for validation/final selection.
-	if len(validationExamples) == 0 {
-		validationExamples = cloneEvaluationExamples(trainExamples)
+	if len(validation) == 0 {
+		validation = train.batch
 	}
 	if g.getCurrentPopulation() == nil {
 		g.resetValidationState()
-		if err := g.initializePopulation(ctx, program); err != nil {
+		if err := g.initializePopulation(ctx, seed); err != nil {
 			return fmt.Errorf("failed to initialize population: %w", err)
 		}
 		g.state.CurrentGeneration = 0
 	}
 
-	validationAdapter := newGEPAScorerAdapter(program, validationExamples, scorer, concurrentScoring)
+	validationAdapter := train.withBatch(validation)
 	// Fresh runs validate only the seed. Checkpoints omit transient evaluations,
 	// so resumed runs rehydrate each retained candidate once, charging the budget.
 	for _, candidate := range g.getCurrentPopulation().Candidates {
@@ -1405,8 +908,7 @@ func (g *GEPA) runIterativeOptimizationLoop(ctx context.Context, program core.Pr
 			g.recordStopDecision(&GEPAStopDecision{Reason: "perfect_validation"})
 			return g.saveRunState()
 		}
-		adapter := newGEPAScorerAdapter(program, g.evaluationBatchForGeneration(trainExamples, generation-1), scorer, concurrentScoring)
-		g.setLatestEvaluationAdapter(adapter)
+		adapter := train.withBatch(g.evaluationBatchForGeneration(train.batch, generation-1))
 		g.state.CurrentGeneration = generation
 		if !g.runCandidateIteration(ctx, adapter, validationAdapter) {
 			return g.saveRunState()
@@ -1486,85 +988,6 @@ func (g *GEPA) resetValidationState() {
 	g.state.BestValidationCandidate = nil
 	g.state.BestValidationFitness = math.Inf(-1)
 	g.state.LastValidatedGeneration = -1
-}
-
-func (g *GEPA) evaluateValidationPopulation(ctx context.Context, program core.Program, validationExamples []core.Example, metric core.Metric) error {
-	if len(validationExamples) == 0 {
-		g.resetValidationState()
-		return nil
-	}
-
-	population := g.getCurrentPopulation()
-	if population == nil {
-		return fmt.Errorf("no current population to validate")
-	}
-
-	logger := logging.GetLogger()
-	logger.Info(ctx, "Validating population: generation=%d, candidates=%d, examples=%d",
-		population.Generation,
-		len(population.Candidates),
-		len(validationExamples))
-
-	adapter := g.newEvaluationAdapterForExamples(program, validationExamples, metric)
-	p := pool.New().WithMaxGoroutines(g.config.ConcurrencyLevel)
-
-	var mu sync.Mutex
-	bestFitness := math.Inf(-1)
-	var bestCandidate *GEPACandidate
-	candidateEvaluations := make(map[string]*gepaCandidateEvaluation, len(population.Candidates))
-	recordValidationEvaluation := func(candidate *GEPACandidate, evaluation *gepaCandidateEvaluation) {
-		if candidate == nil || evaluation == nil {
-			return
-		}
-
-		score := evaluation.AverageScore
-
-		mu.Lock()
-		defer mu.Unlock()
-
-		candidateEvaluations[candidate.ID] = evaluation
-		if bestCandidate == nil || score > bestFitness || (score == bestFitness && candidate.ID < bestCandidate.ID) {
-			bestCandidate = g.copyCandidate(candidate)
-			bestCandidate.Fitness = score
-			bestFitness = score
-			if bestCandidate.Metadata == nil {
-				bestCandidate.Metadata = make(map[string]any)
-			}
-			bestCandidate.Metadata["validation_score"] = score
-		}
-	}
-
-	for _, candidate := range population.Candidates {
-		if candidate == nil {
-			continue
-		}
-
-		if cachedEvaluation := g.state.GetCandidateValidationEvaluation(candidate.ID); cachedEvaluation != nil {
-			recordValidationEvaluation(candidate, cachedEvaluation)
-			continue
-		}
-
-		candidate := candidate
-		p.Go(func() {
-			// Validation must not overwrite training fitness on the working
-			// population or on the all-time best candidate it may reference.
-			evaluation := g.evaluateCandidateWithAdapter(ctx, g.copyCandidate(candidate), adapter)
-			recordValidationEvaluation(candidate, evaluation)
-		})
-	}
-
-	p.Wait()
-	frontier, coverage := buildValidationFrontier(candidateEvaluations)
-	g.state.SetCandidateValidationEvaluations(candidateEvaluations)
-	g.state.SetValidationFrontier(frontier, coverage)
-	g.setBestValidationCandidate(bestCandidate, bestFitness)
-
-	logger.Info(ctx, "Validation completed: generation=%d, evaluated_candidates=%d, best_validation_fitness=%.3f",
-		population.Generation,
-		len(candidateEvaluations),
-		bestFitness)
-
-	return nil
 }
 
 func (g *GEPA) setBestValidationCandidate(candidate *GEPACandidate, fitness float64) {
@@ -1784,123 +1207,31 @@ func GetGEPAState(ctx context.Context) *GEPAState {
 	return nil
 }
 
-// setupInterceptors configures the interceptor chain for GEPA.
-func (g *GEPA) setupInterceptors() {
-	g.interceptorChain.
-		AddModuleInterceptor(g.gepaExecutionTracker).
-		AddModuleInterceptor(g.gepaReflectionLogger)
-}
-
 // installInterceptors applies GEPA interceptors to the program.
-func (g *GEPA) installInterceptors(program core.Program) core.Program {
-	// Clone the program to avoid modifying the original
-	clonedProgram := program.Clone()
-
-	// Install GEPA tracking interceptors using the interceptor chain
-	chain := core.NewInterceptorChain().
-		AddModuleInterceptor(g.gepaExecutionTracker).
-		AddModuleInterceptor(g.gepaReflectionLogger)
-
-	// Apply interceptors to all modules that support them
-	for name, module := range clonedProgram.Modules {
-		if interceptable, ok := module.(core.InterceptableModule); ok {
-			// Track the caller's full pipeline, including interceptors that
-			// short-circuit execution (such as structured-output handlers).
-			interceptable.SetInterceptors(append(chain.GetModuleInterceptors(), interceptable.GetInterceptors()...))
-		} else {
-			// Log warning if module doesn't support interceptors
-			logging.GetLogger().Warn(context.Background(),
-				"Module %s does not support interceptors, GEPA tracking will be limited", name)
+func (g *GEPA) installInterceptors(program core.Program) {
+	for _, target := range instructionTargets(program) {
+		module := target.Predict
+		// Distinguish siblings with the same display name in GEPA's traces
+		// without changing the identity seen by the caller's interceptors.
+		name := target.name
+		observer := func(ctx context.Context, inputs map[string]any, _ *core.ModuleInfo, next core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
+			state := GetGEPAState(ctx)
+			if state == nil {
+				return next(ctx, inputs, opts...)
+			}
+			// ReAct reuses its state map across steps.
+			in := maps.Clone(inputs)
+			start := time.Now()
+			outputs, err := next(ctx, inputs, opts...)
+			state.AddTraceContext(ctx, &ExecutionTrace{
+				CandidateID: CurrentCandidateID(ctx), ModuleName: name,
+				Inputs: in, Outputs: maps.Clone(outputs), Error: err, Success: err == nil,
+				Timestamp: start, Duration: time.Since(start),
+			})
+			return outputs, err
 		}
+		module.SetInterceptors(append([]core.ModuleInterceptor{observer}, module.GetInterceptors()...))
 	}
-
-	return clonedProgram
-}
-
-// gepaExecutionTracker tracks module executions for analysis.
-func (g *GEPA) gepaExecutionTracker(ctx context.Context, inputs map[string]any,
-	info *core.ModuleInfo, handler core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
-
-	// Extract GEPA state from context
-	gepaState := GetGEPAState(ctx)
-	if gepaState == nil {
-		return handler(ctx, inputs, opts...)
-	}
-
-	// Track execution
-	start := time.Now()
-	outputs, err := handler(ctx, inputs, opts...)
-	duration := time.Since(start)
-
-	// Store execution trace
-	trace := &ExecutionTrace{
-		CandidateID: g.getCurrentCandidateID(ctx),
-		ModuleName:  info.ModuleName,
-		Inputs:      inputs,
-		Outputs:     outputs,
-		Error:       err,
-		Duration:    duration,
-		Success:     (err == nil),
-		Timestamp:   start,
-		ContextData: make(map[string]any),
-	}
-
-	gepaState.AddTraceContext(ctx, trace)
-	return outputs, err
-}
-
-// gepaReflectionLogger logs data needed for reflection analysis.
-func (g *GEPA) gepaReflectionLogger(ctx context.Context, inputs map[string]any,
-	info *core.ModuleInfo, handler core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
-
-	// Extract GEPA state from context
-	gepaState := GetGEPAState(ctx)
-	if gepaState == nil {
-		return handler(ctx, inputs, opts...)
-	}
-
-	// Execute the handler
-	start := time.Now()
-	outputs, err := handler(ctx, inputs, opts...)
-	duration := time.Since(start)
-
-	// Log reflection data
-	candidateID := g.getCurrentCandidateID(ctx)
-	reflectionData := map[string]any{
-		"module_name":    info.ModuleName,
-		"execution_time": duration,
-		"success":        err == nil,
-		"input_types":    g.getInputTypes(inputs),
-		"output_types":   g.getOutputTypes(outputs),
-		"error_type":     g.getErrorType(err),
-	}
-
-	// Store in candidate metrics for later reflection
-	gepaState.mu.Lock()
-	defer gepaState.mu.Unlock()
-	if metrics, exists := gepaState.CandidateMetrics[candidateID]; exists {
-		if metrics.Metadata == nil {
-			metrics.Metadata = make(map[string]any)
-		}
-		switch previous := metrics.Metadata["reflection_data"].(type) {
-		case []map[string]any:
-			metrics.Metadata["reflection_data"] = append(previous, reflectionData)
-		case []any: // JSON-decoded checkpoint metadata.
-			metrics.Metadata["reflection_data"] = append(previous, reflectionData)
-		default:
-			metrics.Metadata["reflection_data"] = []map[string]any{reflectionData}
-		}
-	}
-
-	return outputs, err
-}
-
-// getCurrentCandidateID extracts the current candidate ID from context.
-func (g *GEPA) getCurrentCandidateID(ctx context.Context) string {
-	if candidateID, ok := ctx.Value(candidateIDKey).(string); ok {
-		return candidateID
-	}
-	return "unknown"
 }
 
 // CurrentCandidateID returns the GEPA candidate ID attached to the context, or
@@ -1910,115 +1241,6 @@ func CurrentCandidateID(ctx context.Context) string {
 		return candidateID
 	}
 	return "unknown"
-}
-
-// Enhanced interceptor chain monitoring
-
-// getRealTimeInterceptorStats provides real-time statistics about interceptor performance.
-//
-//nolint:unused // This is an advanced feature not yet integrated
-func (g *GEPA) getRealTimeInterceptorStats() map[string]any {
-	stats := map[string]any{
-		"total_executions":      0,
-		"successful_executions": 0,
-		"failed_executions":     0,
-		"average_latency":       time.Duration(0),
-		"interceptor_overhead":  time.Duration(0),
-		"active_candidates":     0,
-	}
-
-	g.state.mu.RLock()
-	defer g.state.mu.RUnlock()
-
-	totalExecutions := 0
-	successfulExecutions := 0
-	var totalLatency time.Duration
-	activeCandidates := make(map[string]bool)
-
-	// Aggregate stats from all execution traces
-	for _, traces := range g.state.ExecutionTraces {
-		for _, trace := range traces {
-			totalExecutions++
-			if trace.Success {
-				successfulExecutions++
-			}
-			totalLatency += trace.Duration
-			activeCandidates[trace.CandidateID] = true
-		}
-	}
-
-	stats["total_executions"] = totalExecutions
-	stats["successful_executions"] = successfulExecutions
-	stats["failed_executions"] = totalExecutions - successfulExecutions
-	stats["active_candidates"] = len(activeCandidates)
-
-	if totalExecutions > 0 {
-		stats["average_latency"] = totalLatency / time.Duration(totalExecutions)
-		stats["success_rate"] = float64(successfulExecutions) / float64(totalExecutions)
-	}
-
-	return stats
-}
-
-// monitorInterceptorHealth monitors the health of the interceptor chain.
-//
-//nolint:unused // This is an advanced feature not yet integrated
-func (g *GEPA) monitorInterceptorHealth() {
-	stats := g.getRealTimeInterceptorStats()
-
-	// Log health metrics
-	logger := logging.GetLogger()
-	logger.Debug(context.Background(),
-		"Interceptor health: executions=%d, success_rate=%.2f, avg_latency=%v, active_candidates=%d",
-		stats["total_executions"],
-		stats["success_rate"],
-		stats["average_latency"],
-		stats["active_candidates"])
-
-	// Alert on potential issues
-	if successRate, ok := stats["success_rate"].(float64); ok && successRate < 0.5 {
-		logger.Warn(context.Background(),
-			"Low interceptor success rate detected: %.2f", successRate)
-	}
-
-	if avgLatency, ok := stats["average_latency"].(time.Duration); ok && avgLatency > 5*time.Second {
-		logger.Warn(context.Background(),
-			"High interceptor latency detected: %v", avgLatency)
-	}
-}
-
-// getInputTypes extracts type information from inputs for reflection.
-func (g *GEPA) getInputTypes(inputs map[string]any) map[string]string {
-	types := make(map[string]string)
-	for key, value := range inputs {
-		if value == nil {
-			types[key] = "nil"
-		} else {
-			types[key] = fmt.Sprintf("%T", value)
-		}
-	}
-	return types
-}
-
-// getOutputTypes extracts type information from outputs for reflection.
-func (g *GEPA) getOutputTypes(outputs map[string]any) map[string]string {
-	types := make(map[string]string)
-	for key, value := range outputs {
-		if value == nil {
-			types[key] = "nil"
-		} else {
-			types[key] = fmt.Sprintf("%T", value)
-		}
-	}
-	return types
-}
-
-// getErrorType categorizes error types for reflection.
-func (g *GEPA) getErrorType(err error) string {
-	if err == nil {
-		return "none"
-	}
-	return g.categorizeError(err)
 }
 
 // logOptimizationResults logs the final optimization results.
@@ -2054,8 +1276,7 @@ func (g *GEPA) logOptimizationResults(ctx context.Context) {
 // Population Management Methods
 
 // initializePopulation creates the initial population of prompt candidates.
-func (g *GEPA) initializePopulation(ctx context.Context, program core.Program) error {
-	baseComponentTexts := componentTextsFromProgram(program)
+func (g *GEPA) initializePopulation(ctx context.Context, baseComponentTexts map[string]string) error {
 	moduleNames := componentModuleNames(baseComponentTexts)
 	if len(moduleNames) == 0 {
 		return fmt.Errorf("optimizers: seed program must contain at least one module")
@@ -2066,7 +1287,6 @@ func (g *GEPA) initializePopulation(ctx context.Context, program core.Program) e
 		Instruction: baseComponentTexts[moduleName], ComponentTexts: baseComponentTexts,
 		CreatedAt: time.Now(),
 	}
-	g.ensureCandidateMetrics(seed.ID)
 	population := &Population{
 		Candidates: []*GEPACandidate{seed},
 	}
@@ -2094,13 +1314,6 @@ func (g *GEPA) getCurrentPopulation() *Population {
 	return nil
 }
 
-// setCurrentMultiObjectiveFitnessMap stores the multi-objective fitness map for the current generation.
-func (g *GEPA) setCurrentMultiObjectiveFitnessMap(fitnessMap map[string]*MultiObjectiveFitness) {
-	g.state.mu.Lock()
-	defer g.state.mu.Unlock()
-	g.state.MultiObjectiveFitnessMap = fitnessMap
-}
-
 // updateBestCandidate updates the best candidate if a better one is found.
 func (g *GEPA) updateBestCandidate(candidate *GEPACandidate) {
 	g.state.mu.Lock()
@@ -2118,104 +1331,6 @@ func (g *GEPA) updateBestCandidate(candidate *GEPACandidate) {
 			candidate.Generation,
 			candidate.Instruction)
 	}
-}
-
-// Evolutionary Operators
-
-// evolvePopulation advances the working population by updating one selected
-// candidate at a time. The latest population snapshot remains available for
-// history/debugging, but the operational step is now a single proposal/accept
-// cycle rather than rebuilding an entire offspring population.
-func (g *GEPA) evolvePopulation(ctx context.Context) error {
-	logger := logging.GetLogger()
-	currentPop := g.getCurrentPopulation()
-	if currentPop == nil {
-		return fmt.Errorf("no current population found")
-	}
-
-	nextGeneration := currentPop.Generation + 1
-	logger.Info(ctx, "Updating population for generation %d", nextGeneration)
-
-	source := g.selectCandidateForUpdate(currentPop)
-	if source == nil {
-		return fmt.Errorf("no candidates available for proposal evolution")
-	}
-
-	nextCandidate, attempted := g.proposeNextGenerationCandidate(ctx, currentPop, source, nextGeneration)
-	g.ensureCandidateMetrics(nextCandidate.ID)
-	g.syncCandidateUpdateState(ctx, nextCandidate)
-
-	newPopulation, replaced := g.populationSnapshotWithReplacement(currentPop, source.ID, nextCandidate, nextGeneration)
-	if !replaced {
-		return fmt.Errorf("candidate %s not found in current population", source.ID)
-	}
-	g.recomputePopulationBest(newPopulation)
-
-	// Add to population history
-	g.state.mu.Lock()
-	g.state.PopulationHistory = append(g.state.PopulationHistory, newPopulation)
-	// A skipped mutation provides no evidence of stagnation. Count an update
-	// only when a proposal was attempted, including proposals rejected by the
-	// metric. Advance the counter here, not each time HasConverged is queried.
-	if attempted {
-		if newPopulation.BestFitness-currentPop.BestFitness < g.config.ConvergenceThreshold {
-			g.state.ConvergenceStatus.StagnationCount++
-		} else {
-			g.state.ConvergenceStatus.StagnationCount = 0
-		}
-	}
-	g.state.mu.Unlock()
-	if newPopulation.BestCandidate != nil {
-		g.updateBestCandidate(newPopulation.BestCandidate)
-	}
-
-	logger.Info(ctx, "Population updated: generation=%d, source_candidate=%s, replacement_candidate=%s, population_size=%d",
-		newPopulation.Generation,
-		source.ID,
-		nextCandidate.ID,
-		len(newPopulation.Candidates))
-
-	return nil
-}
-
-func (g *GEPA) proposeNextGenerationCandidate(ctx context.Context, population *Population, source *GEPACandidate, nextGeneration int) (*GEPACandidate, bool) {
-	if population == nil || source == nil {
-		return nil, false
-	}
-
-	componentSelection := g.selectComponentsForUpdate(source)
-
-	merged, mergeAttempted := g.tryAncestorMergeProposal(ctx, population, source, nextGeneration)
-	if merged != nil {
-		return g.applyComponentSelectionState(merged, componentSelection.nextCursor), true
-	}
-
-	var proposed *GEPACandidate
-	var mutationAttempted bool
-	switch len(componentSelection.modules) {
-	case 0:
-		proposed = nil
-	case 1:
-		focusedSource := g.prepareCandidateForComponentUpdate(source, componentSelection.modules[0])
-		proposed, mutationAttempted = g.mutate(ctx, focusedSource)
-		if proposed == focusedSource {
-			proposed = source
-		}
-	default:
-		proposed, mutationAttempted = g.proposeMultiComponentCandidate(ctx, source, componentSelection.modules, nextGeneration)
-	}
-
-	if proposed == nil || proposed == source {
-		carried := g.copyCandidate(source)
-		carried.Generation = nextGeneration
-		return g.applyComponentSelectionState(carried, componentSelection.nextCursor), mergeAttempted || mutationAttempted
-	}
-
-	if proposed.Generation < nextGeneration {
-		proposed.Generation = nextGeneration
-	}
-
-	return g.applyComponentSelectionState(proposed, componentSelection.nextCursor), true
 }
 
 func (g *GEPA) prepareCandidateForComponentUpdate(source *GEPACandidate, moduleName string) *GEPACandidate {
@@ -2241,14 +1356,7 @@ func (g *GEPA) selectComponentsForUpdate(candidate *GEPACandidate) gepaComponent
 
 	moduleNames := componentModuleNames(cloneCandidateComponentTexts(candidate))
 	if len(moduleNames) == 0 {
-		moduleName := strings.TrimSpace(candidate.ModuleName)
-		if moduleName == "" {
-			return gepaComponentSelectionPlan{}
-		}
-		return gepaComponentSelectionPlan{
-			modules:    []string{moduleName},
-			nextCursor: 0,
-		}
+		return gepaComponentSelectionPlan{}
 	}
 
 	switch g.config.ComponentSelection {
@@ -2300,68 +1408,6 @@ func (g *GEPA) applyComponentSelectionState(candidate *GEPACandidate, nextCursor
 	}
 	candidate.Metadata[gepaComponentSelectionCursorMetadataKey] = nextCursor
 	return candidate
-}
-
-func (g *GEPA) proposeMultiComponentCandidate(ctx context.Context, source *GEPACandidate, modules []string, nextGeneration int) (*GEPACandidate, bool) {
-	if source == nil || len(modules) == 0 {
-		return nil, false
-	}
-
-	working := g.copyCandidate(source)
-	componentTexts := cloneCandidateComponentTexts(source)
-	if len(componentTexts) == 0 {
-		return nil, false
-	}
-
-	appliedModules := make([]string, 0, len(modules))
-	metadataSources := []map[string]any{source.Metadata}
-	focusedModule := strings.TrimSpace(source.ModuleName)
-
-	for _, moduleName := range modules {
-		focused := g.copyCandidate(working)
-		focused.ComponentTexts = cloneComponentTexts(componentTexts)
-		focused.ModuleName = moduleName
-		focused.Instruction = candidateInstructionForModule(working, moduleName)
-
-		proposed := g.proposeMutationCandidate(ctx, focused)
-		if proposed == nil || proposed == focused {
-			continue
-		}
-
-		componentTexts = cloneCandidateComponentTexts(proposed)
-		working.ComponentTexts = cloneComponentTexts(componentTexts)
-		working.ModuleName = moduleName
-		working.Instruction = candidateInstructionForModule(proposed, moduleName)
-		metadataSources = append(metadataSources, proposed.Metadata)
-		appliedModules = append(appliedModules, moduleName)
-		focusedModule = moduleName
-	}
-
-	if len(appliedModules) == 0 {
-		return nil, false
-	}
-
-	proposed := &GEPACandidate{
-		ID:             g.generateCandidateID(),
-		ModuleName:     focusedModule,
-		Instruction:    candidateInstructionForModule(working, focusedModule),
-		ComponentTexts: cloneComponentTexts(componentTexts),
-		Generation:     nextGeneration,
-		Fitness:        source.Fitness,
-		ParentIDs:      []string{source.ID},
-		CreatedAt:      time.Now(),
-		Metadata: mergeCandidateMetadata(map[string]any{
-			"proposal_type":        "multi_component_update",
-			"updated_components":   append([]string(nil), appliedModules...),
-			"component_update_all": true,
-		}, metadataSources...),
-	}
-
-	accepted := g.acceptCandidateProposal(ctx, source, proposed)
-	if accepted == source {
-		return nil, true
-	}
-	return accepted, true
 }
 
 // selectCandidates returns candidates sampled according to the configured
@@ -2450,7 +1496,7 @@ func (g *GEPA) metricSelectionPopulation(population *Population, validation bool
 		}
 		keys := make([]string, len(evaluation.Cases))
 		for i, evalCase := range evaluation.Cases {
-			keys[i] = exampleCacheKey(evalCase.Example)
+			keys[i] = evalCase.key
 		}
 		if batchKeys == nil {
 			batchKeys = keys
@@ -2491,31 +1537,6 @@ func (g *GEPA) findPopulationCandidateByID(population *Population, candidateID s
 	return nil
 }
 
-func (g *GEPA) populationSnapshotWithReplacement(current *Population, sourceID string, replacement *GEPACandidate, generation int) (*Population, bool) {
-	if current == nil {
-		return nil, false
-	}
-
-	snapshot := &Population{
-		Candidates:  make([]*GEPACandidate, len(current.Candidates)),
-		Generation:  generation,
-		BestFitness: current.BestFitness,
-	}
-
-	replaced := false
-	for i, candidate := range current.Candidates {
-		switch {
-		case !replaced && candidate != nil && candidate.ID == sourceID:
-			snapshot.Candidates[i] = g.copyCandidate(replacement)
-			replaced = true
-		default:
-			snapshot.Candidates[i] = g.copyCandidate(candidate)
-		}
-	}
-
-	return snapshot, replaced
-}
-
 func (g *GEPA) recomputePopulationBest(population *Population) {
 	if population == nil {
 		return
@@ -2534,24 +1555,6 @@ func (g *GEPA) recomputePopulationBest(population *Population) {
 	}
 	if population.BestCandidate == nil {
 		population.BestFitness = 0.0
-	}
-}
-
-func (g *GEPA) syncCandidateUpdateState(ctx context.Context, updated *GEPACandidate) {
-	if updated == nil {
-		return
-	}
-
-	evaluation := g.state.GetCandidateEvaluation(updated.ID)
-	if evaluation == nil {
-		adapter := g.getLatestEvaluationAdapter()
-		if adapter != nil {
-			evaluation = g.evaluateCandidateWithAdapter(ctx, updated, adapter)
-			g.state.UpsertCandidateEvaluation(updated.ID, evaluation)
-		}
-	}
-	if evaluation != nil {
-		updated.Fitness = evaluation.AverageScore
 	}
 }
 
@@ -2616,218 +1619,6 @@ func (g *GEPA) rouletteSelection(population *Population, count int) []*GEPACandi
 	return selected
 }
 
-// mutate applies mutation to a candidate and reports whether a proposal was attempted.
-func (g *GEPA) mutate(ctx context.Context, candidate *GEPACandidate) (*GEPACandidate, bool) {
-	proposed := g.proposeMutationCandidate(ctx, candidate)
-	if proposed == candidate {
-		return candidate, false
-	}
-
-	return g.acceptMutationProposal(ctx, candidate, proposed), true
-}
-
-func (g *GEPA) proposeMutationCandidate(ctx context.Context, candidate *GEPACandidate) *GEPACandidate {
-	if g.rng.Float64() > g.config.MutationRate {
-		return candidate // No mutation
-	}
-
-	if proposed := g.reflectionGuidedMutation(ctx, candidate); proposed != nil {
-		return proposed
-	}
-
-	return g.semanticMutation(ctx, candidate)
-}
-
-// semanticMutation performs LLM-based semantic mutation.
-func (g *GEPA) semanticMutation(ctx context.Context, candidate *GEPACandidate) *GEPACandidate {
-	mutationTypes := []string{
-		"enhance_specificity",
-		"simplify_language",
-		"add_examples",
-		"change_tone",
-		"restructure_logic",
-		"add_constraints",
-		"modify_emphasis",
-	}
-
-	mutationType := mutationTypes[g.rng.Intn(len(mutationTypes))]
-
-	var promptBuilder strings.Builder
-	promptBuilder.WriteString(fmt.Sprintf(`Apply a "%s" mutation to this instruction:
-Original: "%s"
-
-Mutation requirements for "%s":
-%s`,
-		mutationType,
-		candidate.Instruction,
-		mutationType,
-		g.getMutationDescription(mutationType)))
-
-	if reflection := g.latestReflectionForCandidate(candidate.ID); reflection != nil {
-		if len(reflection.Weaknesses) > 0 {
-			promptBuilder.WriteString("\n\nRecent weaknesses to address:\n")
-			for _, weakness := range reflection.Weaknesses {
-				if strings.TrimSpace(weakness) == "" {
-					continue
-				}
-				promptBuilder.WriteString("- ")
-				promptBuilder.WriteString(strings.TrimSpace(weakness))
-				promptBuilder.WriteString("\n")
-			}
-		}
-		if len(reflection.Suggestions) > 0 {
-			promptBuilder.WriteString("\nRecent improvement suggestions to incorporate:\n")
-			for _, suggestion := range reflection.Suggestions {
-				if strings.TrimSpace(suggestion) == "" {
-					continue
-				}
-				promptBuilder.WriteString("- ")
-				promptBuilder.WriteString(strings.TrimSpace(suggestion))
-				promptBuilder.WriteString("\n")
-			}
-		}
-	}
-
-	promptBuilder.WriteString("\nGenerate a mutated version that keeps the core intent but explicitly addresses the recent weaknesses and suggestions when they are relevant.")
-	prompt := promptBuilder.String()
-
-	core.RecordModelCall(ctx, g.generationLLM)
-	response, err := g.generationLLM.Generate(ctx, prompt)
-	if err != nil {
-		return g.fallbackMutation(candidate)
-	}
-
-	mutatedInstruction := g.extractMutatedInstruction(response.Content)
-	if mutatedInstruction == "" || mutatedInstruction == candidate.Instruction {
-		return g.fallbackMutation(candidate)
-	}
-
-	return &GEPACandidate{
-		ID:             g.generateCandidateID(),
-		ModuleName:     candidate.ModuleName,
-		Instruction:    mutatedInstruction,
-		ComponentTexts: deriveCandidateComponentTexts(candidate, candidate.ModuleName, mutatedInstruction),
-		Generation:     candidate.Generation + 1,
-		ParentIDs:      []string{candidate.ID},
-		CreatedAt:      time.Now(),
-		Metadata: mergeCandidateMetadata(map[string]any{
-			"mutation_type":  mutationType,
-			"parent_fitness": candidate.Fitness,
-		}, candidate.Metadata),
-	}
-}
-
-// getMutationDescription returns description for mutation type.
-func (g *GEPA) getMutationDescription(mutationType string) string {
-	descriptions := map[string]string{
-		"enhance_specificity": "Make the instruction more specific and detailed",
-		"simplify_language":   "Use simpler, clearer language while maintaining meaning",
-		"add_examples":        "Include concrete examples or scenarios",
-		"change_tone":         "Modify the tone (formal/casual, direct/gentle, etc.)",
-		"restructure_logic":   "Reorganize the logical flow of the instruction",
-		"add_constraints":     "Add helpful constraints or guidelines",
-		"modify_emphasis":     "Change what aspects are emphasized or prioritized",
-	}
-	return descriptions[mutationType]
-}
-
-func (g *GEPA) latestReflectionForCandidate(candidateID string) *ReflectionResult {
-	if g == nil || candidateID == "" {
-		return nil
-	}
-
-	g.state.mu.RLock()
-	defer g.state.mu.RUnlock()
-
-	for _, reflection := range slices.Backward(g.state.ReflectionHistory) {
-		if reflection == nil || reflection.CandidateID != candidateID {
-			continue
-		}
-		cloned := *reflection
-		cloned.Strengths = append([]string(nil), reflection.Strengths...)
-		cloned.Weaknesses = append([]string(nil), reflection.Weaknesses...)
-		cloned.Suggestions = append([]string(nil), reflection.Suggestions...)
-		return &cloned
-	}
-	return nil
-}
-
-// extractMutatedInstruction extracts the mutated instruction from LLM response.
-func (g *GEPA) extractMutatedInstruction(content string) string {
-	lines := strings.Split(content, "\n")
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Mutation") || strings.HasPrefix(line, "Original") {
-			continue
-		}
-
-		// Remove quotes and clean up
-		line = strings.Trim(line, "\"'")
-		if len(line) > 10 {
-			return line
-		}
-	}
-
-	return ""
-}
-
-// fallbackMutation provides simple fallback mutation when LLM fails.
-func (g *GEPA) fallbackMutation(candidate *GEPACandidate) *GEPACandidate {
-	// Simple word-level mutations
-	words := strings.Fields(candidate.Instruction)
-	if len(words) == 0 {
-		return candidate
-	}
-
-	// Random mutations
-	mutationType := g.rng.Intn(3)
-	var mutatedInstruction string
-
-	switch mutationType {
-	case 0: // Add adjective
-		adjectives := []string{"carefully", "thoroughly", "precisely", "clearly", "effectively"}
-		adj := adjectives[g.rng.Intn(len(adjectives))]
-		mutatedInstruction = adj + " " + candidate.Instruction
-	case 1: // Replace a word with synonym
-		synonyms := map[string][]string{
-			"provide": {"give", "supply", "deliver", "present"},
-			"analyze": {"examine", "study", "evaluate", "assess"},
-			"create":  {"generate", "produce", "develop", "build"},
-			"explain": {"describe", "clarify", "elaborate", "detail"},
-		}
-
-		mutatedWords := make([]string, len(words))
-		copy(mutatedWords, words)
-
-		for i, word := range words {
-			if syns, exists := synonyms[strings.ToLower(word)]; exists && g.rng.Float64() < 0.3 {
-				mutatedWords[i] = syns[g.rng.Intn(len(syns))]
-				break
-			}
-		}
-		mutatedInstruction = strings.Join(mutatedWords, " ")
-	default: // Add qualifying phrase
-		phrases := []string{" with attention to detail", " ensuring accuracy", " step by step", " comprehensively"}
-		phrase := phrases[g.rng.Intn(len(phrases))]
-		mutatedInstruction = candidate.Instruction + phrase
-	}
-
-	return &GEPACandidate{
-		ID:             g.generateCandidateID(),
-		ModuleName:     candidate.ModuleName,
-		Instruction:    mutatedInstruction,
-		ComponentTexts: deriveCandidateComponentTexts(candidate, candidate.ModuleName, mutatedInstruction),
-		Generation:     candidate.Generation + 1,
-		ParentIDs:      []string{candidate.ID},
-		CreatedAt:      time.Now(),
-		Metadata: mergeCandidateMetadata(map[string]any{
-			"mutation_type":  "fallback",
-			"parent_fitness": candidate.Fitness,
-		}, candidate.Metadata),
-	}
-}
-
 // copyCandidate creates a deep copy of a candidate.
 func (g *GEPA) copyCandidate(original *GEPACandidate) *GEPACandidate {
 	metadata := cloneCandidateMetadata(original.Metadata)
@@ -2852,399 +1643,19 @@ func (g *GEPA) copyCandidate(original *GEPACandidate) *GEPACandidate {
 	}
 }
 
-// Population Evaluation Methods
-
-// evaluatePopulation evaluates all candidates using the user's metric.
-func (g *GEPA) evaluatePopulation(ctx context.Context, program core.Program, dataset core.Dataset, metric core.Metric) error {
-	logger := logging.GetLogger()
-	population := g.getCurrentPopulation()
-	if population == nil {
-		return fmt.Errorf("no current population to evaluate")
-	}
-
-	logger.Info(ctx, "Evaluating population: generation=%d, candidates=%d",
-		population.Generation,
-		len(population.Candidates))
-
-	adapter := g.newEvaluationAdapter(program, dataset, metric)
-	g.setLatestEvaluationAdapter(adapter)
-
-	// Use concurrent evaluation with controlled concurrency
-	p := pool.New().WithMaxGoroutines(g.config.ConcurrencyLevel)
-
-	var mu sync.Mutex
-	evaluatedCount := 0
-	candidateEvaluations := make(map[string]*gepaCandidateEvaluation, len(population.Candidates))
-
-	for _, candidate := range population.Candidates {
-		candidate := candidate // Capture loop variable
-		p.Go(func() {
-			evaluation := g.evaluateCandidateWithAdapter(ctx, candidate, adapter)
-			fitness := evaluation.AverageScore
-
-			mu.Lock()
-			candidate.Fitness = fitness
-			evaluatedCount++
-			candidateEvaluations[candidate.ID] = evaluation
-
-			// Check for progress logging while still holding the mutex
-			if evaluatedCount%5 == 0 {
-				logger.Info(ctx, "Evaluation progress: evaluated=%d, total=%d, current_fitness=%.3f",
-					evaluatedCount,
-					len(population.Candidates),
-					fitness)
-			}
-			mu.Unlock()
-		})
-	}
-
-	p.Wait()
-	g.state.SetCandidateEvaluations(candidateEvaluations)
-	g.recomputePopulationBest(population)
-	// Publish aggregate fitness only after all examples and module calls finish.
-	for _, candidate := range population.Candidates {
-		g.updateBestCandidate(candidate)
-	}
-
-	logger.Info(ctx, "Population evaluation completed: generation=%d, best_fitness=%.3f, evaluated_candidates=%d",
-		population.Generation,
-		population.BestFitness,
-		evaluatedCount)
-
-	return nil
-}
-
-func (g *GEPA) applyComponentTexts(program core.Program, componentTexts map[string]string) core.Program {
+func applyComponentTexts(program core.Program, componentTexts map[string]string) core.Program {
 	modified := program.Clone()
 	if len(componentTexts) == 0 {
 		return modified
 	}
 
-	for moduleName, instruction := range componentTexts {
-		module, exists := modified.Modules[moduleName]
-		if !exists {
-			continue
+	for _, target := range instructionTargets(modified) {
+		if instruction, ok := componentTexts[target.name]; ok {
+			target.SetSignature(target.GetSignature().WithInstruction(instruction))
 		}
-
-		sig := module.GetSignature()
-		module.SetSignature(core.Signature{
-			Instruction: instruction,
-			Inputs:      sig.Inputs,
-			Outputs:     sig.Outputs,
-		})
 	}
 
 	return modified
-}
-
-// applyCandidate applies the candidate's whole-program instruction state during
-// evaluation. ModuleName/Instruction remain the focused component for the
-// current update step, while ComponentTexts is the authoritative program state.
-func (g *GEPA) applyCandidate(program core.Program, candidate *GEPACandidate) core.Program {
-	if candidate == nil {
-		return program.Clone()
-	}
-
-	componentTexts := cloneCandidateComponentTexts(candidate)
-	if len(componentTexts) > 0 {
-		return g.applyComponentTexts(program, componentTexts)
-	}
-
-	moduleName := strings.TrimSpace(candidate.ModuleName)
-	if moduleName == "" {
-		return program.Clone()
-	}
-
-	instruction := candidateInstructionForModule(candidate, moduleName)
-	if instruction == "" {
-		return program.Clone()
-	}
-
-	return g.applyComponentTexts(program, map[string]string{moduleName: instruction})
-}
-
-// Reflection Engine
-
-// performReflection conducts reflection analysis on the current generation.
-func (g *GEPA) performReflection(ctx context.Context, generation int) error {
-	logger := logging.GetLogger()
-	logger.Info(ctx, "Performing reflection analysis for generation %d", generation)
-
-	population := g.getCurrentPopulation()
-	if population == nil {
-		return fmt.Errorf("no current population for reflection")
-	}
-
-	// Individual candidate reflections
-	reflections := make([]*ReflectionResult, 0, len(population.Candidates))
-	latestReflections := make(map[string]*ReflectionResult, len(population.Candidates))
-
-	for _, candidate := range population.Candidates {
-		traces := g.state.GetTracesForCandidate(candidate.ID)
-		evaluation := g.state.GetCandidateEvaluation(candidate.ID)
-		if len(traces) == 0 && evaluation == nil {
-			continue // Skip candidates with no reflection evidence
-		}
-
-		reflection, err := g.reflectOnCandidate(ctx, candidate, evaluation, traces)
-		if err != nil {
-			logger.Error(ctx, "Failed to reflect on candidate %s: %v",
-				candidate.ID, err)
-			continue
-		}
-
-		reflections = append(reflections, reflection)
-		latestReflections[candidate.ID] = reflection
-	}
-
-	// Store reflection results
-	g.state.mu.Lock()
-	g.state.ReflectionHistory = append(g.state.ReflectionHistory, reflections...)
-	g.state.mu.Unlock()
-	g.state.SetCandidateReflections(latestReflections)
-
-	logger.Info(ctx, "Reflection analysis completed: generation=%d, reflections_generated=%d",
-		generation,
-		len(reflections))
-
-	return nil
-}
-
-// reflectOnCandidate performs reflection analysis on a single candidate.
-func (g *GEPA) reflectOnCandidate(ctx context.Context, candidate *GEPACandidate,
-	evaluation *gepaCandidateEvaluation, traces []ExecutionTrace) (*ReflectionResult, error) {
-
-	// Analyze execution patterns
-	patterns := g.analyzeExecutionPatterns(traces)
-	reflectionInput := g.buildReflectionInput(evaluation)
-
-	// Generate reflection prompt
-	prompt := g.buildReflectionPrompt(candidate, patterns, reflectionInput)
-
-	// Get reflection from LLM
-	core.RecordModelCall(ctx, g.reflectionLLM)
-	response, err := g.reflectionLLM.Generate(ctx, prompt)
-	if err != nil {
-		return g.createFallbackReflection(candidate, patterns), nil
-	}
-
-	// Parse reflection response
-	reflection := g.parseReflectionResponse(response.Content, candidate.ID)
-
-	return reflection, nil
-}
-
-// analyzeExecutionPatterns analyzes execution traces to identify patterns.
-func (g *GEPA) analyzeExecutionPatterns(traces []ExecutionTrace) *ExecutionPatterns {
-	if len(traces) == 0 {
-		return &ExecutionPatterns{
-			ErrorDistribution: make(map[string]int),
-			PerformanceTrends: make([]float64, 0),
-			RichTraceEvidence: make([]string, 0),
-		}
-	}
-
-	patterns := &ExecutionPatterns{
-		ErrorDistribution: make(map[string]int),
-		PerformanceTrends: make([]float64, 0),
-		RichTraceEvidence: make([]string, 0),
-	}
-
-	totalDuration := time.Duration(0)
-	successCount := 0
-	evidenceCounts := make(map[string]int)
-
-	for _, trace := range traces {
-		totalDuration += trace.Duration
-		if trace.Success {
-			successCount++
-			patterns.PerformanceTrends = append(patterns.PerformanceTrends, 1.0)
-		} else {
-			patterns.PerformanceTrends = append(patterns.PerformanceTrends, 0.0)
-			if trace.Error != nil {
-				errorType := g.categorizeError(trace.Error)
-				patterns.ErrorDistribution[errorType]++
-			}
-		}
-
-		for _, evidence := range extractRichTraceEvidence(trace) {
-			evidenceCounts[evidence]++
-		}
-	}
-
-	patterns.TotalExecutions = len(traces)
-	patterns.SuccessCount = successCount
-	patterns.SuccessRate = float64(successCount) / float64(len(traces))
-	patterns.AverageResponseTime = totalDuration / time.Duration(len(traces))
-	patterns.CommonFailures = g.identifyCommonFailures(patterns.ErrorDistribution)
-	patterns.QualityIndicators = g.identifyQualityIndicators(patterns.PerformanceTrends)
-	patterns.RichTraceEvidence = topRichTraceEvidence(evidenceCounts, 6)
-
-	return patterns
-}
-
-// buildReflectionPrompt creates a reflection prompt for a candidate.
-func (g *GEPA) buildReflectionPrompt(candidate *GEPACandidate, patterns *ExecutionPatterns, reflectionInput *gepaReflectionInput) string {
-	richTraceEvidence := "none recorded"
-	if len(patterns.RichTraceEvidence) > 0 {
-		richTraceEvidence = "- " + strings.Join(patterns.RichTraceEvidence, "\n- ")
-	}
-	caseEvidence := g.formatReflectionCaseEvidence(reflectionInput)
-
-	return fmt.Sprintf(`As an expert prompt engineer, critically analyze this instruction and its performance:
-
-INSTRUCTION: "%s"
-MODULE: %s
-GENERATION: %d
-FITNESS: %.3f
-
-EXECUTION PATTERNS:
-- Success Rate: %.1f%% (%d/%d executions)
-- Average Response Time: %v
-- Common Failure Modes: %s
-- Quality Indicators: %s
-
-RICH TRACE EVIDENCE:
-%s
-
-EXAMPLE-LEVEL EVIDENCE:
-%s
-
-Please provide a detailed self-reflection covering:
-
-1. STRENGTHS: What aspects of this instruction work well?
-2. WEAKNESSES: What specific issues limit its effectiveness? Use the rich trace evidence and example-level evidence sections to ground concrete failure modes, loops, mismatches, bad outputs, and error cases.
-3. IMPROVEMENT SUGGESTIONS: Concrete ways to enhance this instruction based on the execution patterns, rich trace evidence, and example-level evidence.
-4. CONFIDENCE: Rate your confidence in this analysis (0.0-1.0)
-
-Format your response as:
-STRENGTHS:
-- [strength 1]
-- [strength 2]
-
-WEAKNESSES:
-- [weakness 1]
-- [weakness 2]
-
-SUGGESTIONS:
-- [suggestion 1]
-- [suggestion 2]
-
-CONFIDENCE: [0.0-1.0]`,
-		candidate.Instruction,
-		candidate.ModuleName,
-		candidate.Generation,
-		candidate.Fitness,
-		patterns.SuccessRate*100,
-		patterns.SuccessCount,
-		patterns.TotalExecutions,
-		patterns.AverageResponseTime,
-		strings.Join(patterns.CommonFailures, ", "),
-		strings.Join(patterns.QualityIndicators, ", "),
-		richTraceEvidence,
-		caseEvidence)
-}
-
-// parseReflectionResponse parses the LLM reflection response.
-func (g *GEPA) parseReflectionResponse(content, candidateID string) *ReflectionResult {
-	reflection := &ReflectionResult{
-		CandidateID:     candidateID,
-		Strengths:       make([]string, 0),
-		Weaknesses:      make([]string, 0),
-		Suggestions:     make([]string, 0),
-		ConfidenceScore: 0.5, // Default confidence
-		Timestamp:       time.Now(),
-		ReflectionDepth: g.config.ReflectionDepth,
-	}
-
-	lines := strings.Split(content, "\n")
-	currentSection := ""
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		// Identify sections
-		if strings.HasPrefix(line, "STRENGTHS:") {
-			currentSection = "strengths"
-			continue
-		} else if strings.HasPrefix(line, "WEAKNESSES:") {
-			currentSection = "weaknesses"
-			continue
-		} else if strings.HasPrefix(line, "SUGGESTIONS:") {
-			currentSection = "suggestions"
-			continue
-		} else if strings.HasPrefix(line, "CONFIDENCE:") {
-			// Extract confidence score
-			parts := strings.Split(line, ":")
-			if len(parts) > 1 {
-				confStr := strings.TrimSpace(parts[1])
-				if _, err := fmt.Sscanf(confStr, "%f", &reflection.ConfidenceScore); err != nil {
-					// Failed to parse confidence, use default
-					reflection.ConfidenceScore = 0.5
-				}
-			}
-			continue
-		}
-
-		// Add to appropriate section
-		if strings.HasPrefix(line, "- ") {
-			item := strings.TrimPrefix(line, "- ")
-			switch currentSection {
-			case "strengths":
-				reflection.Strengths = append(reflection.Strengths, item)
-			case "weaknesses":
-				reflection.Weaknesses = append(reflection.Weaknesses, item)
-			case "suggestions":
-				reflection.Suggestions = append(reflection.Suggestions, item)
-			}
-		}
-	}
-
-	return reflection
-}
-
-// createFallbackReflection creates a basic reflection when LLM fails.
-func (g *GEPA) createFallbackReflection(candidate *GEPACandidate, patterns *ExecutionPatterns) *ReflectionResult {
-	strengths := []string{}
-	weaknesses := []string{}
-	suggestions := []string{}
-
-	// Basic analysis based on patterns
-	if patterns.SuccessRate > 0.7 {
-		strengths = append(strengths, "High success rate indicates effective instruction")
-	} else {
-		weaknesses = append(weaknesses, "Low success rate suggests instruction needs improvement")
-		suggestions = append(suggestions, "Consider making the instruction more specific and clear")
-	}
-
-	if patterns.AverageResponseTime < time.Second {
-		strengths = append(strengths, "Fast execution time")
-	} else {
-		weaknesses = append(weaknesses, "Slow execution time")
-		suggestions = append(suggestions, "Simplify the instruction to reduce processing time")
-	}
-
-	if len(patterns.CommonFailures) > 0 {
-		weaknesses = append(weaknesses, fmt.Sprintf("Common failures: %s", strings.Join(patterns.CommonFailures, ", ")))
-		suggestions = append(suggestions, "Address the common failure modes identified")
-	}
-	if len(patterns.RichTraceEvidence) > 0 {
-		weaknesses = append(weaknesses, fmt.Sprintf("Trace evidence: %s", strings.Join(patterns.RichTraceEvidence, "; ")))
-		suggestions = append(suggestions, "Use the trace evidence to target repeated failure loops, mismatches, and termination issues")
-	}
-
-	return &ReflectionResult{
-		CandidateID:     candidate.ID,
-		Strengths:       strengths,
-		Weaknesses:      weaknesses,
-		Suggestions:     suggestions,
-		ConfidenceScore: 0.3, // Low confidence for fallback
-		Timestamp:       time.Now(),
-		ReflectionDepth: 1,
-	}
 }
 
 func extractRichTraceEvidence(trace ExecutionTrace) []string {
@@ -3305,42 +1716,6 @@ func evidenceFromValue(raw any) []string {
 	}
 }
 
-func topRichTraceEvidence(counts map[string]int, limit int) []string {
-	if len(counts) == 0 {
-		return []string{}
-	}
-
-	type countedEvidence struct {
-		evidence string
-		count    int
-	}
-
-	items := make([]countedEvidence, 0, len(counts))
-	for evidence, count := range counts {
-		if strings.TrimSpace(evidence) == "" {
-			continue
-		}
-		items = append(items, countedEvidence{evidence: evidence, count: count})
-	}
-
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].count == items[j].count {
-			return items[i].evidence < items[j].evidence
-		}
-		return items[i].count > items[j].count
-	})
-
-	if limit > 0 && len(items) > limit {
-		items = items[:limit]
-	}
-
-	result := make([]string, 0, len(items))
-	for _, item := range items {
-		result = append(result, fmt.Sprintf("%s (seen %dx)", item.evidence, item.count))
-	}
-	return result
-}
-
 func truncateEvidence(value string, limit int) string {
 	if limit <= 0 || len(value) <= limit {
 		return value
@@ -3349,113 +1724,6 @@ func truncateEvidence(value string, limit int) string {
 		return value[:limit]
 	}
 	return value[:limit-3] + "..."
-}
-
-// Helper methods for reflection analysis
-
-// categorizeError categorizes an error for analysis.
-func (g *GEPA) categorizeError(err error) string {
-	errStr := err.Error()
-	switch {
-	case strings.Contains(errStr, "timeout"):
-		return "timeout"
-	case strings.Contains(errStr, "parse"):
-		return "parsing_error"
-	case strings.Contains(errStr, "format"):
-		return "format_error"
-	case strings.Contains(errStr, "invalid"):
-		return "invalid_input"
-	default:
-		return "other"
-	}
-}
-
-// identifyCommonFailures identifies the most common failure modes.
-func (g *GEPA) identifyCommonFailures(errorDist map[string]int) []string {
-	if len(errorDist) == 0 {
-		return []string{}
-	}
-
-	// Sort by frequency
-	type errorCount struct {
-		errorType string
-		count     int
-	}
-
-	errors := make([]errorCount, 0, len(errorDist))
-	for errorType, count := range errorDist {
-		errors = append(errors, errorCount{errorType, count})
-	}
-
-	// Simple sort by count (descending)
-	for i := 0; i < len(errors); i++ {
-		for j := i + 1; j < len(errors); j++ {
-			if errors[j].count > errors[i].count {
-				errors[i], errors[j] = errors[j], errors[i]
-			}
-		}
-	}
-
-	// Return top 3 most common failures
-	result := make([]string, 0, 3)
-	for i, err := range errors {
-		if i >= 3 {
-			break
-		}
-		result = append(result, err.errorType)
-	}
-
-	return result
-}
-
-// identifyQualityIndicators identifies quality indicators from performance trends.
-func (g *GEPA) identifyQualityIndicators(trends []float64) []string {
-	if len(trends) == 0 {
-		return []string{}
-	}
-
-	indicators := make([]string, 0)
-
-	// Calculate average performance
-	sum := 0.0
-	for _, score := range trends {
-		sum += score
-	}
-	avg := sum / float64(len(trends))
-
-	if avg > 0.8 {
-		indicators = append(indicators, "consistently_high_performance")
-	} else if avg < 0.3 {
-		indicators = append(indicators, "consistently_low_performance")
-	} else {
-		indicators = append(indicators, "variable_performance")
-	}
-
-	// Check for improvement trend
-	if len(trends) > 3 {
-		firstHalf := trends[:len(trends)/2]
-		secondHalf := trends[len(trends)/2:]
-
-		firstAvg := 0.0
-		for _, score := range firstHalf {
-			firstAvg += score
-		}
-		firstAvg /= float64(len(firstHalf))
-
-		secondAvg := 0.0
-		for _, score := range secondHalf {
-			secondAvg += score
-		}
-		secondAvg /= float64(len(secondHalf))
-
-		if secondAvg > firstAvg+0.1 {
-			indicators = append(indicators, "improving_over_time")
-		} else if secondAvg < firstAvg-0.1 {
-			indicators = append(indicators, "degrading_over_time")
-		}
-	}
-
-	return indicators
 }
 
 // Convergence and Final Application Methods
@@ -3506,7 +1774,7 @@ func (g *GEPA) applyBestCandidate(program core.Program) core.Program {
 			bestCandidate.Instruction)
 	}
 
-	return g.applyCandidate(program, bestCandidate)
+	return applyComponentTexts(program, cloneCandidateComponentTexts(bestCandidate))
 }
 
 func (g *GEPA) bestCandidateForApplication() (*GEPACandidate, float64, bool) {

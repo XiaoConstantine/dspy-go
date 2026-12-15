@@ -198,20 +198,20 @@ func offlineShapeProgram(model *offlineShapeLLM) core.Program {
 		route = modules.NewChainOfThought(signature)
 	}
 	route.SetLLM(model)
-	moduleMap := map[string]core.Module{"route": route}
-	if model.shape == "pipeline" {
-		writer := modules.NewPredict(core.NewSignature([]core.InputField{{Name: "query"}},
-			[]core.OutputField{{Name: "completion", Prefix: "completion:"}}).WithInstruction(offlineCopy))
-		writer.SetLLM(model)
-		moduleMap["write"] = writer
+	if model.shape != "pipeline" {
+		return core.NewProgramFromModule("route", route)
 	}
+	writer := modules.NewPredict(core.NewSignature([]core.InputField{{Name: "query"}},
+		[]core.OutputField{{Name: "completion", Prefix: "completion:"}}).WithInstruction(offlineCopy))
+	writer.SetLLM(model)
+	moduleMap := map[string]core.Module{"route": route, "write": writer}
 	return core.NewProgramWithForwardFactory(moduleMap, func(bound map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
 		return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-			output, err := bound["route"].(core.InterceptableModule).ProcessWithInterceptors(ctx, inputs, nil)
-			if err != nil || bound["write"] == nil {
+			output, err := bound["route"].Process(ctx, inputs)
+			if err != nil {
 				return output, err
 			}
-			return bound["write"].(core.InterceptableModule).ProcessWithInterceptors(ctx, map[string]any{"query": output["query"]}, nil)
+			return bound["write"].Process(ctx, map[string]any{"query": output["query"]})
 		}
 	})
 }

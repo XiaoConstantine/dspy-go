@@ -82,15 +82,7 @@ func RunGEPAExample(apiKey, datasetName string, generations int, verbose bool) {
 	module := modules.NewChainOfThought(*signature).WithStructuredOutput()
 
 	// Create the program to be optimized
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"reasoner": module},
-		func(bound map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			module := bound["reasoner"]
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return module.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("reasoner", module)
 
 	// Keep the default metric-call budget and attempt one proposal per iteration.
 	config := optimizers.DefaultGEPAConfig()
@@ -128,9 +120,6 @@ func RunGEPAExample(apiKey, datasetName string, generations int, verbose bool) {
 
 	// Test the optimized program on new examples
 	testOptimizedProgram(ctx, logger, optimizedProgram, examples, datasetName, metricFunc)
-
-	// Demonstrate paper's key contribution: access to diverse elite solutions
-	demonstrateParetoArchive(ctx, logger, gepa)
 }
 
 func loadDataset(datasetName string) ([]core.Example, error) {
@@ -258,16 +247,10 @@ func displayOptimizationResults(ctx context.Context, logger *logging.Logger, gep
 		logger.Info(ctx, "")
 	}
 
-	// Show Pareto archive statistics (key paper contribution)
-	archive := state.GetParetoArchive()
-	logger.Info(ctx, "📊 Pareto Archive (Elite Solutions):")
-	logger.Info(ctx, "Elite solutions preserved: %d", len(archive))
-	logger.Info(ctx, "These candidates cover different examples under the supplied metric.")
-	logger.Info(ctx, "")
-
 	// Show evolution statistics
 	logger.Info(ctx, "🧬 Evolution Statistics:")
 	logger.Info(ctx, "Population History: %d generations", len(state.PopulationHistory))
+	logger.Info(ctx, "Candidates on the validation frontier: %d", len(state.ValidationCoverage))
 	logger.Info(ctx, "Metric Calls: %d", state.MetricCallCount())
 	logger.Info(ctx, "")
 }
@@ -312,39 +295,6 @@ func testOptimizedProgram(ctx context.Context, logger *logging.Logger, program c
 	avgScore := totalScore / float64(testCount)
 	logger.Info(ctx, "📈 Average Test Score: %.4f", avgScore)
 	logger.Info(ctx, "")
-}
-
-func demonstrateParetoArchive(ctx context.Context, logger *logging.Logger, gepa *optimizers.GEPA) {
-	state := gepa.GetOptimizationState()
-	archive := state.GetParetoArchive()
-
-	logger.Info(ctx, "🎯 GEPA Paper's Key Innovation - Pareto Archive Analysis:")
-	logger.Info(ctx, "%s", "="+strings.Repeat("=", 55))
-
-	if len(archive) == 0 {
-		logger.Info(ctx, "No solutions in Pareto archive")
-		return
-	}
-
-	logger.Info(ctx, "The archive contains %d solutions covering different examples:", len(archive))
-
-	// Show up to 3 diverse solutions from the archive
-	showCount := 3
-	if len(archive) < showCount {
-		showCount = len(archive)
-	}
-
-	for i := 0; i < showCount; i++ {
-		candidate := archive[i]
-		logger.Info(ctx, "")
-		logger.Info(ctx, "Elite Solution %d:", i+1)
-		logger.Info(ctx, "  Generation: %d", candidate.Generation)
-		logger.Info(ctx, "  Fitness: %.4f", candidate.Fitness)
-		logger.Info(ctx, "  Instruction: %s", candidate.Instruction)
-	}
-
-	logger.Info(ctx, "")
-	logger.Info(ctx, "The returned program maximizes aggregate validation score; the archive retains alternatives.")
 }
 
 // ProgressReporter implements core.ProgressReporter for GEPA.
