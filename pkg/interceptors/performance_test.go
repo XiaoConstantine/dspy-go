@@ -158,6 +158,7 @@ func TestCircuitBreaker(t *testing.T) {
 
 func TestCachingModuleInterceptor(t *testing.T) {
 	cache := NewMemoryCache()
+	defer cache.Stop()
 	interceptor := CachingModuleInterceptor(cache, time.Second)
 
 	ctx := context.Background()
@@ -179,13 +180,19 @@ func TestCachingModuleInterceptor(t *testing.T) {
 		t.Errorf("Expected call count 1, got %v", result1["call_count"])
 	}
 
-	// Second call with same inputs should use cache
+	// Neither the first caller nor a cache hit owns the stored map.
+	result1["result"] = "changed after miss"
 	result2, err := interceptor(ctx, inputs, info, handler)
 	if err != nil {
 		t.Errorf("Expected no error, got %v", err)
 	}
-	if result2["call_count"] != 1 {
-		t.Errorf("Expected cached result with call count 1, got %v", result2["call_count"])
+	if result2["call_count"] != 1 || result2["result"] != "success" {
+		t.Errorf("cache changed after miss: %v", result2)
+	}
+	delete(result2, "result")
+	again, err := interceptor(ctx, inputs, info, handler)
+	if err != nil || again["result"] != "success" || callCount != 1 {
+		t.Errorf("cache changed after hit: result=%v calls=%d err=%v", again, callCount, err)
 	}
 
 	// Different inputs should execute handler again
@@ -478,7 +485,9 @@ func TestRetryModuleInterceptor(t *testing.T) {
 }
 
 func TestCachingModuleInterceptor_MissesAfterProgramChanges(t *testing.T) {
-	interceptor := CachingModuleInterceptor(NewMemoryCache(), time.Minute)
+	cache := NewMemoryCache()
+	defer cache.Stop()
+	interceptor := CachingModuleInterceptor(cache, time.Minute)
 	signature := core.NewSignature(
 		[]core.InputField{{Field: core.NewField("question")}},
 		[]core.OutputField{{Field: core.NewField("answer")}},
@@ -505,8 +514,16 @@ func TestCachingModuleInterceptor_MissesAfterProgramChanges(t *testing.T) {
 	}
 
 	// Each change an optimizer or caller can make must miss the cache.
+	withOutput := func(opt core.FieldOption) *core.ModuleInfo {
+		info := base()
+		info.Signature.Outputs = []core.OutputField{{Field: core.NewField("answer", opt)}}
+		return info
+	}
 	changed := map[string]*core.ModuleInfo{
-		"instruction": core.NewModuleInfo("qa", "Predict", signature.WithInstruction("Answer at length.")),
+		"enum":                         withOutput(core.WithEnum("red", "blue")),
+		"single enum containing comma": withOutput(core.WithEnum("red,blue")),
+		"native reasoning":             withOutput(core.WithNativeReasoning()),
+		"instruction":                  core.NewModuleInfo("qa", "Predict", signature.WithInstruction("Answer at length.")),
 		"demos": base().WithDemos([]core.Example{{
 			Inputs: map[string]any{"question": "d"}, Outputs: map[string]any{"answer": "a"},
 		}}),
@@ -636,8 +653,8 @@ func TestPerformanceHelperFunctions(t *testing.T) {
 		inputs := map[string]any{"test": "value"}
 		info := core.NewModuleInfo("TestModule", "TestType", core.Signature{})
 
-		key1 := generateModuleCacheKey(inputs, info)
-		key2 := generateModuleCacheKey(inputs, info)
+		key1 := generateModuleCacheKey(t.Context(), inputs, info)
+		key2 := generateModuleCacheKey(t.Context(), inputs, info)
 
 		// Same inputs should generate same key
 		if key1 != key2 {
@@ -646,7 +663,7 @@ func TestPerformanceHelperFunctions(t *testing.T) {
 
 		// Different inputs should generate different key
 		differentInputs := map[string]any{"test": "different"}
-		key3 := generateModuleCacheKey(differentInputs, info)
+		key3 := generateModuleCacheKey(t.Context(), differentInputs, info)
 
 		if key1 == key3 {
 			t.Error("Expected different inputs to generate different cache key")

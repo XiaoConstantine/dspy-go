@@ -265,8 +265,8 @@ func TestDeterministicCacheKeys(t *testing.T) {
 
 	info := core.NewModuleInfo("TestModule", "TestType", core.Signature{})
 
-	key1 := generateModuleCacheKey(inputs1, info)
-	key2 := generateModuleCacheKey(inputs2, info)
+	key1 := generateModuleCacheKey(t.Context(), inputs1, info)
+	key2 := generateModuleCacheKey(t.Context(), inputs2, info)
 
 	if key1 != key2 {
 		t.Errorf("Expected same cache keys for equivalent maps, got %s and %s", key1, key2)

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -232,17 +233,19 @@ func (cb *CircuitBreaker) GetState() CircuitState {
 	return cb.state
 }
 
-// CachingModuleInterceptor creates an interceptor that caches module results.
-// It uses input data and module info to generate cache keys.
+// CachingModuleInterceptor caches non-streaming results. Each caller owns its
+// output map; values inside it are shared and should be treated as read-only.
 func CachingModuleInterceptor(cache Cache, ttl time.Duration) core.ModuleInterceptor {
 	return func(ctx context.Context, inputs map[string]any, info *core.ModuleInfo, handler core.ModuleHandler, opts ...core.Option) (map[string]any, error) {
-		// Generate cache key from inputs and module info
-		cacheKey := generateModuleCacheKey(inputs, info)
+		cacheKey := generateModuleCacheKey(ctx, inputs, info, opts...)
+		if cacheKey == "" {
+			return handler(ctx, inputs, opts...)
+		}
 
 		// Try to get from cache first
 		if cached, found := cache.Get(cacheKey); found {
 			if result, ok := cached.(map[string]any); ok {
-				return result, nil
+				return maps.Clone(result), nil
 			}
 		}
 
@@ -252,8 +255,7 @@ func CachingModuleInterceptor(cache Cache, ttl time.Duration) core.ModuleInterce
 			return result, err
 		}
 
-		// Cache the successful result
-		cache.Set(cacheKey, result, ttl)
+		cache.Set(cacheKey, maps.Clone(result), ttl)
 		return result, nil
 	}
 }
@@ -515,12 +517,23 @@ func CircuitBreakerToolInterceptor(cb *CircuitBreaker) core.ToolInterceptor {
 
 // Helper functions
 
-// generateModuleCacheKey creates a cache key for module results.
-// It hashes module identity, effective signature (instruction, fields, types,
-// optionality), demonstrations, model identifier, and inputs so optimized
-// programs never serve stale entries.
-func generateModuleCacheKey(inputs map[string]any, info *core.ModuleInfo) string {
+// generateModuleCacheKey returns an empty key when the request cannot be cached.
+func generateModuleCacheKey(ctx context.Context, inputs map[string]any, info *core.ModuleInfo, opts ...core.Option) string {
+	options := resolveModuleOptions(info, opts)
+	if options.StreamHandler != nil {
+		// A cached final result cannot replay the stream's callbacks.
+		return ""
+	}
+	generation := core.NewGenerateOptions()
+	for _, opt := range options.GenerateOptions {
+		if opt != nil {
+			opt(generation)
+		}
+	}
 	hasher := sha256.New()
+	if err := json.NewEncoder(hasher).Encode(generation); err != nil {
+		return ""
+	}
 
 	hasher.Write([]byte(info.ModuleName))
 	hasher.Write([]byte{0})
@@ -529,41 +542,24 @@ func generateModuleCacheKey(inputs map[string]any, info *core.ModuleInfo) string
 	hasher.Write([]byte(info.Version))
 	hasher.Write([]byte{0})
 
-	// Effective signature (instruction + inputs/outputs/types/optionality).
-	hasher.Write([]byte(info.Signature.Instruction))
-	hasher.Write([]byte{0})
-	for _, f := range info.Signature.Inputs {
-		hasher.Write([]byte(f.Name))
-		hasher.Write([]byte(":"))
-		hasher.Write([]byte(f.Type))
-		hasher.Write([]byte(":"))
-		hasher.Write([]byte(f.Description))
-		if f.Optional {
-			hasher.Write([]byte(":opt"))
+	// Cache hits bypass adapter validation. Quote each field and enum value so
+	// delimiters in prompts or allowed values cannot change the field boundaries.
+	writeField := func(direction string, f core.Field) {
+		goType := ""
+		if f.GoType != nil {
+			goType = f.GoType.String()
 		}
-		hasher.Write([]byte{0})
+		fmt.Fprintf(hasher, "%s %q %q %q %q %t %q %q %t %q\n", direction,
+			f.Name, f.Type, f.Description, f.Prefix, f.Optional, goType, f.Schema, f.NativeReasoning, f.EnumValues())
+	}
+	fmt.Fprintf(hasher, "%q\n", info.Signature.Instruction)
+	for _, f := range info.Signature.Inputs {
+		writeField("in", f.Field)
 	}
 	for _, f := range info.Signature.Outputs {
-		hasher.Write([]byte(f.Name))
-		hasher.Write([]byte(":"))
-		hasher.Write([]byte(f.Type))
-		hasher.Write([]byte(":"))
-		hasher.Write([]byte(f.Description))
-		hasher.Write([]byte(":"))
-		hasher.Write([]byte(f.Prefix))
-		if f.Optional {
-			hasher.Write([]byte(":opt"))
-		}
-		if f.GoType != nil {
-			hasher.Write([]byte(":"))
-			hasher.Write([]byte(f.GoType.String()))
-		}
-		if len(f.Schema) > 0 {
-			hasher.Write([]byte(":"))
-			hasher.Write([]byte(f.Schema))
-		}
-		hasher.Write([]byte{0})
+		writeField("out", f.Field)
 	}
+	hasher.Write([]byte{0})
 
 	// Demonstrations.
 	if len(info.Demos) > 0 {
@@ -573,11 +569,11 @@ func generateModuleCacheKey(inputs map[string]any, info *core.ModuleInfo) string
 		hasher.Write([]byte{0})
 	}
 
-	// Model identity.
-	if info.LLM != nil {
-		hasher.Write([]byte(info.LLM.ProviderName()))
+	// Use the same local, runtime, then global precedence as generation.
+	if llm := core.ResolveDefaultLLM(ctx, info); llm != nil {
+		hasher.Write([]byte(llm.ProviderName()))
 		hasher.Write([]byte("/"))
-		hasher.Write([]byte(info.LLM.ModelID()))
+		hasher.Write([]byte(llm.ModelID()))
 		hasher.Write([]byte{0})
 	}
 
