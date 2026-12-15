@@ -319,14 +319,7 @@ func offlineProgram(model core.LLM) core.Program {
 	).WithInstruction(offlineBaseline)
 	predict := modules.NewPredict(signature)
 	predict.SetLLM(model)
-	return core.NewProgramWithForwardFactory(map[string]core.Module{"route": predict},
-		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				// Exercise GEPA's actual installed interceptors, including its parent
-				// selection objectives; plain text Predict.Process bypasses them.
-				return modules["route"].(core.InterceptableModule).ProcessWithInterceptors(ctx, inputs, nil)
-			}
-		})
+	return core.NewProgramFromModule("route", predict)
 }
 
 func offlineWithInstruction(base core.Program, instruction string) core.Program {

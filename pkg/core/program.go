@@ -2,8 +2,9 @@ package core
 
 import (
 	"context"
+	"maps"
 	"reflect"
-	"sort"
+	"slices"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/errors"
 )
@@ -20,7 +21,8 @@ type Program struct {
 	forwardFactory ForwardFactory
 }
 
-// NewProgram creates a new Program with the given modules and forward function.
+// NewProgram creates a program with a fixed forward function. For optimization,
+// use NewProgramFromModule or NewProgramWithForwardFactory so clones run their own modules.
 func NewProgram(modules map[string]Module, forward func(context.Context, map[string]any) (map[string]any, error)) Program {
 	return Program{
 		Modules: modules,
@@ -28,16 +30,27 @@ func NewProgram(modules map[string]Module, forward func(context.Context, map[str
 	}
 }
 
+// NewProgramFromModule runs one named module. Clones and optimizer candidates
+// run their own copy of the module. The name is also its key in saved programs.
+// To optimize nested predictors, implement [SubModuleProvider] on each
+// composite and clone its children independently.
+func NewProgramFromModule(name string, module Module) Program {
+	return NewProgramWithForwardFactory(map[string]Module{name: module}, func(bound map[string]Module) func(context.Context, map[string]any) (map[string]any, error) {
+		return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
+			m := bound[name]
+			if m == nil {
+				return nil, errors.New(errors.InvalidWorkflowState, "missing program module: "+name)
+			}
+			return m.Process(ctx, inputs)
+		}
+	})
+}
+
 // NewProgramWithForwardFactory creates a program whose forward function can be
 // safely rebound against cloned or replaced modules.
 func NewProgramWithForwardFactory(modules map[string]Module, factory ForwardFactory) Program {
-	program := Program{
-		Modules:        modules,
-		forwardFactory: factory,
-	}
-	if factory != nil {
-		program.Forward = factory(modules)
-	}
+	program := Program{Modules: modules}
+	program.SetForwardFactory(factory)
 	return program
 }
 
@@ -65,25 +78,18 @@ func (p Program) Execute(ctx context.Context, inputs map[string]any) (map[string
 	return outputs, nil
 }
 
-// GetSignature returns the overall signature of the program
-// This would need to be defined based on the Forward function's expected inputs and outputs.
+// GetSignature returns the signature of the first module by name.
 func (p Program) GetSignature() Signature {
 	if len(p.Modules) == 0 {
 		return Signature{}
 	}
-
-	moduleNames := make([]string, 0, len(p.Modules))
-	for name := range p.Modules {
-		moduleNames = append(moduleNames, name)
-	}
-	sort.Strings(moduleNames)
-
-	return p.Modules[moduleNames[0]].GetSignature()
+	return p.GetModules()[0].GetSignature()
 }
 
-// Clone creates a deep copy of the Program.
+// Clone copies the modules. Only a forward factory can rebind the forward
+// function to the copies; an ordinary closure retains its captured modules.
 func (p Program) Clone() Program {
-	modulesCopy := make(map[string]Module)
+	modulesCopy := make(map[string]Module, len(p.Modules))
 	for name, module := range p.Modules {
 		modulesCopy[name] = module.Clone()
 	}
@@ -96,15 +102,10 @@ func (p Program) Clone() Program {
 // function against the supplied modules; otherwise it preserves the original
 // forward function pointer.
 func (p Program) RebindModules(modules map[string]Module) Program {
-	rebound := Program{
-		Modules:        modules,
-		Forward:        p.Forward,
-		forwardFactory: p.forwardFactory,
-	}
 	if p.forwardFactory != nil {
-		rebound.Forward = p.forwardFactory(modules)
+		return NewProgramWithForwardFactory(modules, p.forwardFactory)
 	}
-	return rebound
+	return NewProgram(modules, p.Forward)
 }
 
 // HasForwardFactory reports whether clones of the program run their own
@@ -134,12 +135,15 @@ func (p Program) Equal(other Program) bool {
 	return true
 }
 
-// AddModule adds a new module to the Program.
+// AddModule adds or replaces a module and rebuilds factory-bound forwards.
 func (p *Program) AddModule(name string, module Module) {
 	if p.Modules == nil {
 		p.Modules = make(map[string]Module)
 	}
 	p.Modules[name] = module
+	if p.forwardFactory != nil {
+		p.Forward = p.forwardFactory(p.Modules)
+	}
 }
 
 // SetForward sets the forward function for the Program.
@@ -161,14 +165,8 @@ func (p *Program) SetForwardFactory(factory ForwardFactory) {
 // GetModules returns all modules in deterministic alphabetical order by name.
 // This ensures consistent behavior across operations that iterate over modules.
 func (p *Program) GetModules() []Module {
-	moduleNames := make([]string, 0, len(p.Modules))
-	for name := range p.Modules {
-		moduleNames = append(moduleNames, name)
-	}
-	sort.Strings(moduleNames)
-
-	modules := make([]Module, len(moduleNames))
-	for i, name := range moduleNames {
+	modules := make([]Module, len(p.Modules))
+	for i, name := range slices.Sorted(maps.Keys(p.Modules)) {
 		modules[i] = p.Modules[name]
 	}
 	return modules

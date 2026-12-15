@@ -178,12 +178,10 @@ func TestProgram(t *testing.T) {
 		mockOriginal.On("Process", mock.Anything, mock.Anything).Return(map[string]any{"test": "original"}, nil).Once()
 		mockCloned.On("Process", mock.Anything, mock.Anything).Return(map[string]any{"test": "clone"}, nil).Once()
 
-		// Create the original program using a clone-safe forward factory.
-		original := NewProgramWithForwardFactory(map[string]Module{"test": mockOriginal}, func(modules map[string]Module) func(context.Context, map[string]any) (map[string]any, error) {
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return modules["test"].Process(ctx, inputs)
-			}
-		})
+		original := NewProgramFromModule("test", mockOriginal)
+		require.True(t, original.HasForwardFactory())
+		_, err := original.RebindModules(nil).Execute(t.Context(), nil)
+		require.ErrorContains(t, err, "missing program module: test")
 
 		// Test GetSignature (first call)
 		sig := original.GetSignature()
@@ -312,6 +310,21 @@ func TestProgram(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, map[string]any{"result": "ok"}, output)
 		mockModule.AssertExpectations(t)
+	})
+
+	t.Run("AddModule rebinds a factory that captured a module", func(t *testing.T) {
+		program := NewProgramWithForwardFactory(map[string]Module{"test": NewModule(Signature{})}, func(modules map[string]Module) func(context.Context, map[string]any) (map[string]any, error) {
+			bound := modules["test"]
+			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
+				return bound.Process(ctx, inputs)
+			}
+		})
+		replacement := new(MockModule)
+		replacement.On("Process", mock.Anything, mock.Anything).Return(map[string]any{"result": "new"}, nil).Once()
+		program.AddModule("test", replacement)
+		output, err := program.Execute(t.Context(), nil)
+		require.NoError(t, err)
+		assert.Equal(t, "new", output["result"])
 	})
 
 	t.Run("AddModule initializes nil module map", func(t *testing.T) {

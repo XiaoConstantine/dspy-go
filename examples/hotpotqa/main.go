@@ -208,11 +208,7 @@ func RunHotPotQAExample(apiKey string, maxExamples int) {
 
 	// The forward function is built from the program's own modules, so the
 	// compiled program runs the module that holds the bootstrapped demos.
-	program := core.NewProgramWithForwardFactory(map[string]core.Module{"cot": cot}, func(mods map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-		return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-			return mods["cot"].Process(ctx, inputs)
-		}
-	})
+	program := core.NewProgramFromModule("cot", cot)
 
 	// Keep predictions whose F1 against the reference answer is at least 0.5.
 	optimizer := optimizers.NewBootstrapFewShot(nil, 5)

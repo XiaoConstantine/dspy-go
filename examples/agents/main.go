@@ -202,16 +202,7 @@ func RunEvalutorOptimizerExample(ctx context.Context, logger *logging.Logger) {
 	// Create predict module with the signature and native JSON structured output
 	predict := modules.NewPredict(signature).WithStructuredOutput()
 
-	// Create program that uses predict module
-	program := core.NewProgramWithForwardFactory(
-		map[string]core.Module{"predict": predict},
-		func(bound map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			predict := bound["predict"]
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return predict.Process(ctx, inputs)
-			}
-		},
-	)
+	program := core.NewProgramFromModule("predict", predict)
 
 	// Create evaluation metric that matches Python implementation
 	metric := func(ctx context.Context, result map[string]any) (bool, string) {

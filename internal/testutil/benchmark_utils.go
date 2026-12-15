@@ -1,7 +1,6 @@
 package testutil
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -106,16 +105,7 @@ func CreateBenchmarkDatasets() map[string]BenchmarkDataset {
 // CreateBenchmarkProgram creates a standard program for benchmarking optimizers.
 // The predictor parameter should be a modules.Predict instance to avoid import cycles.
 func CreateBenchmarkProgram(predictor core.Module) core.Program {
-	return core.NewProgramWithForwardFactory(
-		map[string]core.Module{
-			"predictor": predictor,
-		},
-		func(modules map[string]core.Module) func(context.Context, map[string]any) (map[string]any, error) {
-			return func(ctx context.Context, inputs map[string]any) (map[string]any, error) {
-				return modules["predictor"].Process(ctx, inputs)
-			}
-		},
-	)
+	return core.NewProgramFromModule("predictor", predictor)
 }
 
 // BenchmarkAccuracyMetric provides a standard accuracy metric for benchmarking.
