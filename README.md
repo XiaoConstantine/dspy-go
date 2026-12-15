@@ -29,6 +29,8 @@ DSPy-Go is a native Go implementation of the DSPy framework, bringing systematic
 go get github.com/XiaoConstantine/dspy-go
 ```
 
+Upgrading an existing program? See [Migrating to predictor-based optimization](#migrating-to-predictor-based-optimization) for changes to typed outputs, ReAct demonstrations, and custom modules.
+
 ## Quick Start
 
 ### CLI (Zero Code)
@@ -111,11 +113,61 @@ signature := core.NewSignature(
 // JSON structured output
 cot := modules.NewChainOfThought(signature).WithStructuredOutput()
 
-// XML adapter (alternative)
-interceptors.ApplyXMLInterceptors(predict, interceptors.DefaultXMLConfig())
+// XML output
+predict := modules.NewPredict(signature).WithXMLOutput(interceptors.DefaultXMLConfig())
 ```
 
+`Predict.Process` runs configured interceptors in every output mode. Choose the format before installing middleware such as caching or retries. `GetInterceptors()` now returns only user middleware. Passing an empty list to `ProcessWithInterceptors` skips that middleware while keeping XML and structured output enabled.
+
+Multimodal streaming requires a provider that implements `StreamGenerateWithContent`. Predict sends the current input as media and renders demonstration media as text descriptions.
+
 **[Core Concepts Guide](https://xiaocui.me/dspy-go/docs/guides/core-concepts/)**
+
+## Migrating to predictor-based optimization
+
+### Mark outputs the model may omit
+
+Replace `core.NewTypedSignature[In, Out]().ToLegacySignature()` and its cached variant with `core.SignatureOf[In, Out]()`. It returns a regular `core.Signature`. If you only need a predictor, `modules.NewTypedPredict[In, Out]()` derives the signature for you.
+
+`core.ProcessTypedWithValidation` now returns an error if a non-optional output is missing or nil. Field names default to lowercase. Use a pointer to distinguish an omitted value from a supplied zero value, or mark a value field optional if its zero value is sufficient.
+
+```go
+type In struct{ Question string }
+type Out struct {
+    Answer string `dspy:",required"`      // Also rejects an empty string.
+    Note   *string                       // Omitted: nil. Supplied "": pointer to "".
+    Count  int    `dspy:"count,optional"` // Omitted: 0.
+}
+
+predict := modules.NewTypedPredict[In, Out]()
+```
+
+For this example, `{"answer":"Paris"}` passes validation. Changing `Note` to an untagged `string` makes the same response fail because `note` is missing. Explicitly required numeric and boolean fields accept `0` and `false`.
+
+### Give ReAct examples of complete steps
+
+`ReAct.GetSignature()` now returns the task signature. The text loop adds its protocol fields at execution time and skips demonstrations without both `thought` and `action`, including question/answer pairs from labeled datasets. Use BootstrapFewShot or SIMBA to capture actual steps, or include the step outputs yourself:
+
+```go
+agent := modules.NewReAct(core.SignatureOf[In, Out](), nil, 2)
+agent.Predict.SetDemos([]core.Example{{
+    Inputs: map[string]any{"question": "Capital of France?"},
+    Outputs: map[string]any{
+        "thought": "I can answer directly.",
+        "action":  "<action><tool_name>Finish</tool_name></action>",
+        "answer":  "Paris",
+    },
+}})
+```
+
+The text loop leaves the stored examples intact. The native tool-calling loop can still use task-only examples.
+
+### Expose the predictors your program calls
+
+- For one module, use `core.NewProgramFromModule("qa", predict)`. For custom control flow, use `core.NewProgramWithForwardFactory` and call the modules provided to the factory. A closure passed to `core.NewProgram` keeps calling the originals after cloning, so optimizers reject it.
+- For a custom wrapper, return the actual children from `GetSubModules() []core.Module` and clone mutable children independently in `Clone()`. Implementing `SetSignature` alone no longer makes a module trainable. Optimizers tune nested `*modules.Predict` instances, including ReAct's step and fallback predictors.
+- For GEPA, use `CompileWithScorer` for programs or `optimizers.SearchTexts` for named text. Remove `ReflectionDepth` and calls to the former population-step and multi-objective APIs. Checkpoints no longer include execution traces.
+- Replace prediction observers with module interceptors for application logging. Optimizers collect demonstrations internally. Bootstrap keeps passing examples in training order, including successful JSON retries.
 
 ## Documentation
 

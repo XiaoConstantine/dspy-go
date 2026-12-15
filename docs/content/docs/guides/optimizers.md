@@ -16,7 +16,9 @@ seo:
 
 # Optimizers
 
-**Optimizers** are one of dspy-go's most powerful features. Instead of manually tweaking prompts, optimizers automatically improve your signatures, instructions, and examples based on your dataset and metrics.
+The five program optimizers below tune `*modules.Predict` instances. They follow `GetSubModules()` through nested chains and wrappers. A helper such as a retriever still runs during evaluation, but it never gets prompt proposals. A program without a predictor returns an error.
+
+For standalone texts such as agent instructions or a skill guide, use `optimizers.SearchTexts(ctx, engine, seed, train, validation, evaluate)`. Pass a GEPA engine, a `map[string]string` of named texts, and slices of your own example type. The evaluator receives a private copy of the texts and one example. Return `optimizers.TextResult{Score: score}` and include `Example`, `Outputs`, or `Trace` to give reflection evidence. With no validation slice, GEPA selects the winner on the entire training set.
 
 ## Why Optimize?
 
@@ -147,12 +149,6 @@ func main() {
     state := gepa.GetOptimizationState()
     fmt.Printf("Best fitness: %.3f\n", state.BestFitness)
     fmt.Printf("Generations: %d\n", state.CurrentGeneration)
-
-    // 8. Get Pareto archive (candidates covering different examples)
-    archive := state.GetParetoArchive()
-    fmt.Printf("Elite solutions: %d\n", len(archive))
-
-    // The archive uses per-example user-metric scores, not diagnostic objectives.
 }
 ```
 

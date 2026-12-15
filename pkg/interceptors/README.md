@@ -132,21 +132,18 @@ module.SetInterceptors(chain)
 
 ### XML Structured Output
 
+For `Predict`, use `WithXMLOutput` so the parser and cache use the same configuration. `SetXMLConfig` also works on `ChainOfThought`. User middleware still runs around the selected output mode.
+
 ```go
-// Configure XML interceptor for structured responses
 xmlConfig := interceptors.DefaultXMLConfig().
     WithStrictParsing(true).
-    WithCustomTag("user_query", "query").
+    WithCustomTag("answer", "final").
     WithTypeHints(true)
 
-// Apply XML interceptors
-xmlInterceptor := interceptors.XMLModuleInterceptor(xmlConfig)
-module.SetInterceptors([]core.ModuleInterceptor{xmlInterceptor})
-
-// Module will automatically:
-// 1. Inject XML formatting instructions into prompts
-// 2. Parse XML responses into structured fields
+predict := modules.NewPredict(signature).WithXMLOutput(xmlConfig)
 ```
+
+For a generic module, use `interceptors.ApplyXMLInterceptors(module, xmlConfig)`. It selects the built-in XML mode when available and installs middleware otherwise. If an existing chain already contains `XMLModuleInterceptor`, its formatter and parser take precedence over Predict's defaults for that call.
 
 ### Performance Optimization
 

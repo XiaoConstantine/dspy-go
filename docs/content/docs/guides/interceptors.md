@@ -94,9 +94,12 @@ interceptors.MetricsToolInterceptor()
 
 ### Caching
 
+The module cache keys results by the effective model and generation settings, including per-call overrides. Streaming calls bypass the cache so the handler receives every chunk. You can add, replace, or remove fields in a returned map. Treat nested values as read-only because the cache shares them.
+
 ```go
 // Create memory cache with TTL
 cache := interceptors.NewMemoryCache()
+defer cache.Stop()
 
 // Cache module results
 interceptors.CachingModuleInterceptor(cache, 10*time.Minute)
@@ -208,12 +211,8 @@ XML interceptors provide structured output parsing as an alternative to JSON. Th
 ### Basic Usage
 
 ```go
-// Create a module
-predict := modules.NewPredict(signature)
-
-// Apply XML interceptors with default config
-config := interceptors.DefaultXMLConfig()
-err := interceptors.ApplyXMLInterceptors(predict, config)
+// Predict handles XML even when the caller supplies an empty interceptor list.
+predict := modules.NewPredict(signature).WithXMLOutput(interceptors.DefaultXMLConfig())
 
 // Process as normal - outputs are parsed from XML
 result, err := predict.Process(ctx, map[string]interface{}{
@@ -224,6 +223,8 @@ result, err := predict.Process(ctx, map[string]interface{}{
 fmt.Println(result["answer"])
 fmt.Println(result["confidence"])
 ```
+
+On `Predict` and `ChainOfThought`, `ApplyXMLInterceptors` selects XML output and preserves user middleware. Calling it again replaces the XML settings without duplicating the prompt instructions. Other interceptable modules receive XML formatting and parsing as middleware.
 
 ### Preset Configurations
 

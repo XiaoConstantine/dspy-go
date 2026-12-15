@@ -93,20 +93,11 @@
 //	    // Create a ChainOfThought module
 //	    cot := modules.NewChainOfThought(signature)
 //
-//	    // Create a program
-//	    program := core.NewProgram(
-//	        map[string]core.Module{"cot": cot},
-//	        func(ctx context.Context, inputs map[string]interface{}) (map[string]interface{}, error) {
-//	            return cot.Process(ctx, inputs)
-//	        },
-//	    )
-//
-//	    // Execute the program
-//	    result, err := program.Execute(context.Background(), map[string]interface{}{
+//	    result, err := cot.Process(context.Background(), map[string]interface{}{
 //	        "question": "What is the capital of France?",
 //	    })
 //	    if err != nil {
-//	        log.Fatalf("Error executing program: %v", err)
+//	        log.Fatalf("Error answering question: %v", err)
 //	    }
 //
 //	    fmt.Printf("Answer: %s\n", result["answer"])
@@ -256,16 +247,7 @@
 //	    )
 //
 //	    module := modules.NewPredict(signature)
-//	    // Optimizers change copies of the modules, so the forward function
-//	    // must be built from the modules it is given.
-//	    program := core.NewProgramWithForwardFactory(
-//	        map[string]core.Module{"predictor": module},
-//	        func(bound map[string]core.Module) func(context.Context, map[string]interface{}) (map[string]interface{}, error) {
-//	            return func(ctx context.Context, inputs map[string]interface{}) (map[string]interface{}, error) {
-//	                return bound["predictor"].Process(ctx, inputs)
-//	            }
-//	        },
-//	    )
+//	    program := core.NewProgramFromModule("predictor", module)
 //
 //	    // Start from one seed; validate children only after minibatch improvement.
 //	    config := optimizers.DefaultGEPAConfig()
@@ -299,7 +281,7 @@
 //	        return 0.0, nil
 //	    })
 //
-//	    // Optimize the program using GEPA's multi-objective evolutionary approach
+//	    // Optimize the program using GEPA and the supplied scorer
 //	    optimizedProgram, err := gepa.CompileWithScorer(context.Background(), program, dataset, scorer)
 //	    if err != nil {
 //	        log.Fatalf("GEPA optimization failed: %v", err)
@@ -311,9 +293,7 @@
 //	    fmt.Printf("Best fitness achieved: %.3f\n", state.BestFitness)
 //	    fmt.Printf("Best prompt: %s\n", state.BestCandidate.Instruction)
 //
-//	    // Access Pareto archive of elite solutions
-//	    archive := state.GetParetoArchive()
-//	    fmt.Printf("Elite solutions in archive: %d\n", len(archive))
+//	    fmt.Printf("Candidates on the validation frontier: %d\n", len(state.ValidationCoverage))
 //
 //	    // Use the optimized program
 //	    result, err := optimizedProgram.Execute(context.Background(), map[string]interface{}{

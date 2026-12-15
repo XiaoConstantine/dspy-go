@@ -117,11 +117,10 @@ The XML interceptor system consists of two main components:
 ### With Existing Modules
 
 ```go
-// Apply to any interceptable module
-module := yourModule // Must implement core.InterceptableModule
-xmlInterceptor := interceptors.XMLModuleInterceptor(config)
-module.SetInterceptors([]core.ModuleInterceptor{xmlInterceptor})
+predict := modules.NewPredict(signature).WithXMLOutput(config)
 ```
+
+Use `SetXMLConfig` to change the configuration on an existing `Predict` or `ChainOfThought`. The examples below show how to add XML to custom modules without a built-in output mode.
 
 ### With Other Interceptors
 

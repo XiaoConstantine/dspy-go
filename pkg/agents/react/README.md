@@ -151,8 +151,8 @@ func main() {
         Result string `json:"result"`
     }
 
-    signature := core.NewTypedSignature[Input, Output]()
-    err := agent.Initialize(llm, signature.ToLegacySignature())
+    signature := core.SignatureOf[Input, Output]()
+    err := agent.Initialize(llm, signature)
 
     // Register tools
     tools := []core.Tool{searchTool, calculatorTool, summarizerTool}
