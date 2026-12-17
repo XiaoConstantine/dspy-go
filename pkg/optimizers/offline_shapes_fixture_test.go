@@ -31,12 +31,14 @@ func newOfflineShapeLLM(shape string, late bool) *offlineShapeLLM {
 	return &offlineShapeLLM{offlineLLM: newOfflineLLM(), shape: shape, late: late}
 }
 
-func (m *offlineShapeLLM) Generate(ctx context.Context, prompt string, _ ...core.GenerateOption) (*core.LLMResponse, error) {
+func (m *offlineShapeLLM) Generate(ctx context.Context, prompt string, opts ...core.GenerateOption) (*core.LLMResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.sample = newOfflineSampler(prompt, opts)
+	defer func() { m.sample = nil }()
 	if strings.HasPrefix(prompt, "Given the fields ") {
 		response, err := m.completeShape(prompt, false)
 		return &core.LLMResponse{Content: response}, err
@@ -74,14 +76,14 @@ func (m *offlineShapeLLM) lateProposal(prompt string) (string, bool) {
 			return m.propose(flat(10*m.refinements), flat(10*m.refinements+1), flat(10*m.refinements+2), flat(10*m.refinements+3), flat(10*m.refinements+4)), true
 		}
 		return m.propose(offlineCorrect, offlinePartial, offlineDecoy, offlineOther, flat(100)), true
-	case strings.HasPrefix(prompt, "Generate a variation of the following instruction"),
-		strings.HasPrefix(prompt, "Given the following instruction and rule"):
+	case strings.HasPrefix(prompt, simbaFeedbackPrompt):
 		m.proposals++
-		// SIMBA defaults: incumbent plus five new candidates per step.
-		if m.proposals <= 15 {
-			return m.propose(flat(0)), true
+		// Three steps can request at most seven pieces of advice each
+		// (six rollouts plus one extra proposal per step).
+		if m.proposals <= 3*7 {
+			return offlineFeedback(strings.ReplaceAll(prompt, "oracle_metadata:", "withheld_metadata:")), true
 		}
-		return m.propose(offlineCorrect), true
+		return offlineFeedback(prompt), true
 	case strings.HasPrefix(prompt, "You are improving a GEPA instruction"):
 		m.proposals++
 		if m.proposals <= 3 {

@@ -30,6 +30,10 @@ func offlineShapeCases(shape string) []offlineCase {
 		switch tc.name {
 		case "BootstrapFewShot", "TPE":
 			continue
+		case "SIMBA":
+			tc.new = func(seed int64) core.Optimizer {
+				return lateSIMBA(seed, 8)
+			}
 		case "COPRO":
 			// Default depth two cannot reach a fourth refinement. This is a
 			// documented budget increase, not a weaker score threshold.
@@ -44,6 +48,14 @@ func offlineShapeCases(shape string) []offlineCase {
 		cases = append(cases, tc)
 	}
 	return cases
+}
+
+// The plateau delays advice. Allowing demonstrations would let SIMBA learn
+// directly from sampled labels without ever reaching the delayed advice.
+func lateSIMBA(seed int64, steps int) *SIMBA {
+	s := NewSIMBA(WithSIMBAMaxDemos(0), WithSIMBAMaxSteps(steps))
+	s.rng = rand.New(rand.NewSource(seed))
+	return s
 }
 
 func offlineShapeMIPROSearch(seed int64) SearchStrategy {
@@ -329,9 +341,7 @@ func TestOfflineLateRejectsThreeStepBudget(t *testing.T) {
 			}
 		case "SIMBA":
 			tc.new = func(seed int64) core.Optimizer {
-				s := NewSIMBA(WithSIMBAMaxSteps(3))
-				s.rng = rand.New(rand.NewSource(seed))
-				return s
+				return lateSIMBA(seed, 3)
 			}
 		case "GEPA_default", "GEPA_tournament":
 			strategy := "adaptive_pareto"

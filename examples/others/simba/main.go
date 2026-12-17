@@ -121,14 +121,14 @@ func RunSIMBAExample(apiKey string) {
 
 	// Create SIMBA optimizer with configuration optimized for demonstration
 	// This showcases SIMBA's key features and introspective capabilities
-	logger.Info(ctx, "Creating SIMBA optimizer with introspective learning enabled...")
+	logger.Info(ctx, "Creating SIMBA optimizer...")
 
 	optimizer := optimizers.NewSIMBA(
 		// Configure for demonstration - smaller values for faster execution
 		optimizers.WithSIMBABatchSize(4),        // Small batches for stochastic optimization
-		optimizers.WithSIMBAMaxSteps(6),         // Enough steps to show convergence
-		optimizers.WithSIMBANumCandidates(4),    // Generate multiple instruction variants
-		optimizers.WithSamplingTemperature(0.3), // Moderate exploration vs exploitation
+		optimizers.WithSIMBAMaxSteps(6),         // Steps over shuffled epochs
+		optimizers.WithSIMBANumCandidates(4),    // Rollouts per example; up to 5 proposals per step
+		optimizers.WithSamplingTemperature(0.3), // Softmax temperature for sampling parents
 	)
 
 	// Display initial program state
@@ -136,13 +136,12 @@ func RunSIMBAExample(apiKey string) {
 	displayProgramInfo(ctx, program, logger)
 
 	// Run SIMBA optimization with detailed progress tracking
-	logger.Info(ctx, "Starting SIMBA optimization with introspective learning...")
+	logger.Info(ctx, "Starting SIMBA optimization...")
 	logger.Info(ctx, "SIMBA will:")
-	logger.Info(ctx, "  • Generate instruction variants using LLM-based perturbation")
-	logger.Info(ctx, "  • Evaluate candidates on mini-batches for efficiency")
-	logger.Info(ctx, "  • Use temperature-controlled sampling for exploration")
-	logger.Info(ctx, "  • Perform introspective analysis every 2 steps")
-	logger.Info(ctx, "  • Detect convergence automatically")
+	logger.Info(ctx, "  • Run each mini-batch example several times at temperature 1")
+	logger.Info(ctx, "  • Learn from the examples whose runs differ most: add a demo or ask for advice")
+	logger.Info(ctx, "  • Score every proposal on the mini-batch and keep the best of each step")
+	logger.Info(ctx, "  • Validate evenly spaced step winners on the full training set")
 	logger.Info(ctx, "")
 
 	startTime := time.Now()
@@ -257,55 +256,24 @@ func getOutputFieldNames(fields []core.OutputField) []string {
 	return names
 }
 
-// Display SIMBA's introspective insights and analysis.
+// Display SIMBA's search progress.
 func displaySIMBAInsights(ctx context.Context, optimizer *optimizers.SIMBA, logger *logging.Logger) {
 	state := optimizer.GetState()
 	config := optimizer.GetConfig()
 
-	logger.Info(ctx, "\n=== SIMBA INTROSPECTIVE ANALYSIS ===")
-	logger.Info(ctx, "Optimization Statistics:")
-	logger.Info(ctx, "  • Total steps executed: %d/%d", state.CurrentStep+1, config.MaxSteps)
-	logger.Info(ctx, "  • Final best score: %.4f", state.BestScore)
-	logger.Info(ctx, "  • Total candidates evaluated: %d", len(state.CandidateHistory))
+	logger.Info(ctx, "\n=== SIMBA SEARCH ===")
+	logger.Info(ctx, "  • Steps executed: %d/%d", len(state.PerformanceLog), config.MaxSteps)
+	logger.Info(ctx, "  • Best full training-set score: %.4f", state.BestScore)
 	logger.Info(ctx, "  • Optimization duration: %v", time.Since(state.StartTime))
-
-	if len(state.PerformanceLog) > 0 {
-		logger.Info(ctx, "\nOptimization Progress:")
-		for _, step := range state.PerformanceLog {
-			logger.Info(ctx, "  Step %d: Score=%.4f, Improvement=%.4f, Temperature=%.3f, Batch=%d",
-				step.Step, step.BestScore, step.Improvement, step.Temperature, step.BatchSize)
-
-			if step.Introspection != "" {
-				logger.Info(ctx, "    Introspection: %s", truncateString(step.Introspection, 100))
+	for _, step := range state.PerformanceLog {
+		best := 0.0
+		for i, score := range step.CandidateScores {
+			if i == 0 || score > best {
+				best = score
 			}
 		}
-	}
-
-	if len(state.IntrospectionLog) > 0 {
-		logger.Info(ctx, "\nIntrospective Insights:")
-		for i, insight := range state.IntrospectionLog {
-			logger.Info(ctx, "  Analysis %d: %s", i+1, truncateString(insight, 150))
-		}
-	}
-
-	// Show convergence analysis
-	if len(state.PerformanceLog) >= 3 {
-		recentSteps := state.PerformanceLog[max(0, len(state.PerformanceLog)-3):]
-		logger.Info(ctx, "\nConvergence Analysis:")
-
-		totalImprovement := 0.0
-		for _, step := range recentSteps {
-			totalImprovement += step.Improvement
-		}
-		avgImprovement := totalImprovement / float64(len(recentSteps))
-
-		if avgImprovement < config.ConvergenceThreshold {
-			logger.Info(ctx, "  ✓ Converged: Average improvement (%.6f) below threshold (%.6f)",
-				avgImprovement, config.ConvergenceThreshold)
-		} else {
-			logger.Info(ctx, "  ○ Still improving: Average improvement (%.6f) above threshold (%.6f)",
-				avgImprovement, config.ConvergenceThreshold)
-		}
+		logger.Info(ctx, "  Step %d: rollout mean=%.4f, proposals=%d, best proposal=%.4f, batch=%d",
+			step.Step, step.RolloutScore, len(step.CandidateScores), best, step.BatchSize)
 	}
 }
 
@@ -315,14 +283,6 @@ func truncateString(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen-3] + "..."
-}
-
-// Helper function for max.
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 // Enhanced evaluation function with detailed reporting.

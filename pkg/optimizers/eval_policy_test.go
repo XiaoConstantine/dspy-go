@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -98,33 +97,18 @@ func TestCOPROEvaluationAppliesEvalPolicy(t *testing.T) {
 	assert.InDelta(t, 4.0/8, score, 1e-12)
 }
 
-func TestSIMBAEvaluationAppliesEvalPolicy(t *testing.T) {
-	evaluations := map[string]func(*SIMBA, core.Program) (float64, error){
-		"whole program": func(s *SIMBA, program core.Program) (float64, error) {
-			return s.evaluateProgramOnExamples(context.Background(), program, scriptQAExamples(8), policyScorer)
-		},
-		"candidate batch": func(s *SIMBA, program core.Program) (float64, error) {
-			return s.evaluateCandidateOnBatch(context.Background(), program, scriptQAExamples(8), policyScorer)
-		},
-	}
-	for name, evaluate := range evaluations {
-		t.Run(name, func(t *testing.T) {
-			run := func(model *policyModel) (float64, error) {
-				return evaluate(NewSIMBA(WithSIMBAEvalPolicy(policyUnderTest)), policyProgram(model))
-			}
-
-			score, err := run(&policyModel{unparseable: questions(1, 5, 6)})
-			require.NoError(t, err)
-			assert.InDelta(t, (5+3*0.5)/8, score, 1e-12, "an output error is a low score, not an unusable program")
-
-			_, err = run(&policyModel{unparseable: questions(1, 2, 5, 6)})
-			requireMaxErrors(t, err)
-
-			score, err = run(&policyModel{unreachable: questions(1)})
-			require.NoError(t, err)
-			assert.True(t, math.IsInf(score, -1), "any other failure makes the program unusable, as before")
-		})
-	}
+func TestSIMBAEvaluationCountsFailedPredictionsAsZero(t *testing.T) {
+	s := NewSIMBA()
+	examples := scriptQAExamples(8)
+	broken := policyProgram(&policyModel{unreachable: questions(0, 1, 2, 3, 4, 5, 6, 7)})
+	partial := policyProgram(&policyModel{unparseable: questions(1, 5), unreachable: questions(6)})
+	eligible, scores, err := s.scoreCandidates(t.Context(), []core.Program{broken, partial}, examples, policyScorer)
+	require.NoError(t, err)
+	require.Len(t, eligible, 1)
+	assert.Equal(t, []float64{5.0 / 8}, scores)
+	score, err := s.evaluateProgramOnExamples(t.Context(), eligible[0], examples, policyScorer)
+	require.NoError(t, err)
+	assert.Equal(t, 5.0/8, score)
 }
 
 func TestGEPAEvaluationAppliesEvalPolicy(t *testing.T) {

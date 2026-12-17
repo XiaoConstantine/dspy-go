@@ -253,25 +253,49 @@ func TestOfflineTaskContract(t *testing.T) {
 	}
 }
 
+type deterministicOfflineLLM struct{ *offlineLLM }
+
+func (m deterministicOfflineLLM) Generate(ctx context.Context, prompt string, _ ...core.GenerateOption) (*core.LLMResponse, error) {
+	return m.offlineLLM.Generate(ctx, prompt)
+}
+
+func TestOfflineSIMBAWithoutSampling(t *testing.T) {
+	model := deterministicOfflineLLM{newOfflineLLM()}
+	s := NewSIMBA()
+	s.promptModel = model
+	s.rng = rand.New(rand.NewSource(1))
+	optimized, err := s.CompileExamples(t.Context(), offlineProgram(model), offlineExamples(1, 0), offlineMetric)
+	require.NoError(t, err)
+	score, _, err := offlineScore(t.Context(), optimized, offlineExamples(1001, 10000), offlineMetric)
+	require.NoError(t, err)
+	require.Equal(t, 0.25, score, "uniform scores provide no evidence to improve the baseline")
+}
+
 func TestOfflineSIMBARuleRequiresEvidence(t *testing.T) {
-	const analyze = "Analyze the following successful execution trajectories.\n"
-	evidence := "Input: map[prompt:ticket=9 symbols=dcba]\nExpected output: map[completion:dusk coral blue amber]\n"
+	const ticket = "ticket=9 symbols=dcba"
+	const labels = "dusk coral blue amber"
 	for _, tc := range []struct {
-		name, evidence, want string
+		name, input, prediction, want string
 	}{
-		{"ticket with its correct labels", evidence, offlineCorrect},
-		{"no evidence", "", offlineDecoy},
-		{"ticket with wrong labels", "Input: map[prompt:ticket=9 symbols=dcba]\nOutput: map[completion:amber amber amber amber]\n", offlineDecoy},
-		{"labels without a ticket", "Expected output: map[completion:dusk coral blue amber]\n", offlineDecoy},
+		{"correct labels", ticket, labels, "Route tickets by symbol using d=dusk c=coral b=blue a=amber."},
+		{"one correct label", ticket, "amber amber amber amber", "Route tickets by symbol using a=amber."},
+		{"no prediction", ticket, "", offlineUselessRule},
+		{"all wrong", ticket, "amber blue coral dusk", offlineUselessRule},
+		{"labels without a ticket", "", labels, offlineUselessRule},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			model := newOfflineLLM()
-			rule, err := model.Generate(context.Background(), analyze+tc.evidence)
+			prompt := simbaFeedbackPrompt + "\n\n" + simbaPromptFields(map[string]any{
+				"modules_defn":           "Module route\n\tInput Fields: prompt",
+				"module_names":           []string{"route"},
+				"program_inputs":         map[string]string{"prompt": tc.input},
+				"oracle_metadata":        map[string]string{"completion": labels},
+				"better_program_outputs": map[string]string{"completion": tc.prediction},
+			})
+			reply, err := newOfflineLLM().Generate(t.Context(), prompt)
 			require.NoError(t, err)
-			refined, err := model.Generate(context.Background(),
-				fmt.Sprintf("Given the following instruction and rule, create an enhanced instruction.\n\nInstruction: %s\n%s", offlinePartial, rule.Content))
+			advice, err := simbaParseAdvice(reply.Content)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, refined.Content)
+			require.Equal(t, tc.want, advice["route"])
 		})
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand"
 	"sync"
 	"testing"
@@ -254,11 +253,11 @@ func TestUnscorableExampleNeverRaisesScore(t *testing.T) {
 		simba := NewSIMBA(WithLLMConcurrency(3))
 		score, err := simba.evaluateProgramOnExamples(context.Background(), echoProgram(), examples, scorer)
 		require.NoError(t, err)
-		assert.True(t, math.IsInf(score, -1), "same result as a failed program execution")
+		assert.InDelta(t, 5.25/7, score, 1e-12)
 
-		score, err = simba.evaluateCandidateOnBatch(context.Background(), echoProgram(), examples, scorer)
+		_, scores, err := simba.scoreCandidates(context.Background(), []core.Program{echoProgram()}, examples, scorer)
 		require.NoError(t, err)
-		assert.True(t, math.IsInf(score, -1), "same result as a failed program execution")
+		assert.InDelta(t, 5.25/7, scores[0], 1e-12)
 	})
 }
 

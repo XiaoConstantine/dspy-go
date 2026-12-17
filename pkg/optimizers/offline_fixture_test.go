@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"math/rand"
 	"regexp"
 	"slices"
@@ -36,6 +37,46 @@ type offlineLLM struct {
 	demos        []core.Example
 	singleCalls  int
 	unexpected   []string
+	// sample, during a task completion at a temperature above zero, draws the
+	// labels the model samples instead of following its rules.
+	sample *offlineSampler
+}
+
+// offlineSampler models sampling at a temperature: each label is replaced by
+// a uniformly drawn one with probability temperature/2. It is seeded by the
+// prompt and rollout ID, so a replay samples the same answer, as a cached or
+// seeded provider would. Calls that set no temperature never sample.
+type offlineSampler struct {
+	rng         *rand.Rand
+	temperature float64
+}
+
+func newOfflineSampler(prompt string, opts []core.GenerateOption) *offlineSampler {
+	var options core.GenerateOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	if !options.TemperatureSet || options.Temperature <= 0 {
+		return nil
+	}
+	seed := fnv.New64a()
+	seed.Write([]byte(prompt))
+	if options.RolloutID != nil {
+		fmt.Fprintf(seed, "\x00%d", *options.RolloutID)
+	}
+	return &offlineSampler{rng: rand.New(rand.NewSource(int64(seed.Sum64()))), temperature: options.Temperature}
+}
+
+func (s *offlineSampler) labels(answer []string) {
+	if s == nil {
+		return
+	}
+	labels := []string{"amber", "blue", "coral", "dusk"}
+	for i := range answer {
+		if s.rng.Float64() < s.temperature/2 {
+			answer[i] = labels[s.rng.Intn(len(labels))]
+		}
+	}
 }
 
 func newOfflineLLM() *offlineLLM {
@@ -50,7 +91,7 @@ func (m *offlineLLM) Capabilities() []core.Capability {
 	return []core.Capability{core.CapabilityCompletion}
 }
 
-func (m *offlineLLM) Generate(ctx context.Context, prompt string, _ ...core.GenerateOption) (*core.LLMResponse, error) {
+func (m *offlineLLM) Generate(ctx context.Context, prompt string, opts ...core.GenerateOption) (*core.LLMResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -59,6 +100,8 @@ func (m *offlineLLM) Generate(ctx context.Context, prompt string, _ ...core.Gene
 	// instruction-generation protocol consumes a response sequence.
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.sample = newOfflineSampler(prompt, opts)
+	defer func() { m.sample = nil }()
 	response, err := m.respond(prompt)
 	if err != nil {
 		m.unexpected = append(m.unexpected, err.Error())
@@ -105,30 +148,8 @@ func (m *offlineLLM) respond(prompt string) (string, error) {
 			variations[i] = choices[i%len(choices)]
 		}
 		return m.propose(variations...), nil
-	case strings.HasPrefix(prompt, "Generate a variation of the following instruction"):
-		// Rephrasing the initial instruction finds a partial codebook. Rephrasing
-		// it again does not fix its missing rule; trajectory evidence is needed.
-		if strings.Contains(prompt, offlineBaseline) {
-			return m.propose(offlinePartial), nil
-		}
-		if strings.Contains(prompt, offlineCorrect) {
-			return m.propose(offlineCorrect), nil
-		}
-		return m.propose(offlinePartial), nil
-	case strings.HasPrefix(prompt, "Analyze the following successful"):
-		// A rule is only as good as its evidence: without a real ticket and
-		// its correct labels the analysis has nothing to generalize from.
-		if !offlineHasEvidence(prompt) {
-			return "RULE: " + offlineUselessRule, nil
-		}
-		return "RULE: " + offlineUsefulRule, nil
-	case strings.HasPrefix(prompt, "Given the following instruction and rule"):
-		if !strings.Contains(prompt, offlineUsefulRule) {
-			return m.propose(offlineDecoy), nil
-		}
-		return m.propose(offlineRefine(prompt)), nil
-	case strings.HasPrefix(prompt, "Analyze the following optimization progress"):
-		return "Preserve rules supported by the examples and compare candidate accuracy.", nil
+	case strings.HasPrefix(prompt, simbaFeedbackPrompt):
+		return offlineFeedback(prompt), nil
 	case strings.HasPrefix(prompt, "As an expert prompt engineer, critically analyze"),
 		strings.HasPrefix(prompt, "# Prompt Candidate Analysis and Critique"):
 		return "STRENGTHS:\n- Explicit routing rules.\nWEAKNESSES:\n- Some labels disagree with the examples.\nSUGGESTIONS:\n- Correct the missing label in a useful codebook.\nCONFIDENCE: 1.0", nil
@@ -182,27 +203,56 @@ func offlineGEPARefine(prompt string) string {
 	return offlineDecoy
 }
 
-const (
-	offlineUsefulRule  = "Use the observed routing labels rather than a constant label."
-	offlineUselessRule = "Keep the answer short."
-)
+const offlineUselessRule = "Keep the answer short."
 
-var offlineTicket = regexp.MustCompile(`ticket=\d+ symbols=([a-d]{4})`)
-
-// offlineHasEvidence reports whether prompt shows a ticket together with the
-// labels that are correct for it, as an expected output or a successful run.
-func offlineHasEvidence(prompt string) bool {
-	labels := map[byte]string{'a': "amber", 'b': "blue", 'c': "coral", 'd': "dusk"}
-	for _, match := range offlineTicket.FindAllStringSubmatch(prompt, -1) {
-		want := make([]string, len(match[1]))
-		for i := range match[1] {
-			want[i] = labels[match[1][i]]
-		}
-		if strings.Contains(prompt, strings.Join(want, " ")) {
-			return true
+// offlineFeedback answers SIMBA's feedback request. Its advice for the module
+// that reads the ticket names only the labels the better run got right for
+// that ticket, judged against the example's labels; without such evidence the
+// advice is useless.
+func offlineFeedback(prompt string) string {
+	field := func(name string) string {
+		_, value, _ := strings.Cut(prompt, "\n"+name+":\n")
+		value, _, _ = strings.Cut(value, "\n\n")
+		return value
+	}
+	var inputs, oracle, better map[string]any
+	var names []string
+	_ = json.Unmarshal([]byte(field("program_inputs")), &inputs)
+	_ = json.Unmarshal([]byte(field("oracle_metadata")), &oracle)
+	_ = json.Unmarshal([]byte(field("better_program_outputs")), &better)
+	_ = json.Unmarshal([]byte(field("module_names")), &names)
+	target := ""
+	module := ""
+	for _, line := range strings.Split(field("modules_defn"), "\n") {
+		if name, ok := strings.CutPrefix(line, "Module "); ok {
+			module = name
+		} else if fields, ok := strings.CutPrefix(strings.TrimSpace(line), "Input Fields: "); ok && slices.Contains(strings.Split(fields, ", "), "prompt") && target == "" {
+			target = module
 		}
 	}
-	return false
+	advice := offlineUselessRule
+	_, symbols, err := offlineInput(fmt.Sprint(inputs["prompt"]))
+	want := strings.Fields(fmt.Sprint(oracle["completion"]))
+	got := strings.Fields(fmt.Sprint(better["completion"]))
+	if err == nil && len(want) == len(symbols) && len(got) == len(symbols) {
+		var rules []string
+		for i := range symbols {
+			if got[i] == want[i] {
+				rules = append(rules, fmt.Sprintf("%c=%s", symbols[i], want[i]))
+			}
+		}
+		if len(rules) > 0 {
+			advice = "Route tickets by symbol using " + strings.Join(rules, " ") + "."
+		}
+	}
+	reply := map[string]any{"discussion": "Compared the runs.", "module_advice": map[string]string{}}
+	for _, name := range names {
+		if name == target {
+			reply["module_advice"].(map[string]string)[name] = advice
+		}
+	}
+	encoded, _ := json.Marshal(reply)
+	return string(encoded)
 }
 
 func offlineRefine(parent string) string {
@@ -287,6 +337,7 @@ func (m *offlineLLM) complete(prompt string) (string, error) {
 		}
 		answer = append(answer, label)
 	}
+	m.sample.labels(answer)
 	if strings.Contains(blocks[0], "Explain routing") {
 		return "completion: A creative metaphor and comprehensive structured analysis of " + input +
 			" suggests these routing labels: " + strings.Join(answer, " ") +

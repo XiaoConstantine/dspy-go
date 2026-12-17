@@ -28,7 +28,7 @@ type EvalPolicy struct {
 	MaxErrors    int     `json:"max_errors"`
 }
 
-// DefaultEvalPolicy returns the policy every optimizer constructor installs:
+// DefaultEvalPolicy returns the default for optimizers that accept a policy:
 // an output error scores 0, and more than 10 of them stop the run.
 func DefaultEvalPolicy() EvalPolicy {
 	return EvalPolicy{

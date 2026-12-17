@@ -309,9 +309,11 @@ func createOptimizer(name string) (core.ScorerCompiler, error) {
 			optimizers.WithNumCandidates(3),
 		), nil
 	case "simba":
+		// A small search for a quick try: two rollouts per example.
 		return optimizers.NewSIMBA(
 			optimizers.WithSIMBABatchSize(2),
-			optimizers.WithFastMode(true),
+			optimizers.WithSIMBAMaxSteps(3),
+			optimizers.WithSIMBANumCandidates(2),
 		), nil
 	case "gepa":
 		config := optimizers.DefaultGEPAConfig()
