@@ -669,14 +669,8 @@ func (oc *OptimizerComparison) TestSIMBA(ctx context.Context, dataset []core.Exa
 	trainExamples := dataset[:trainSize]
 	valset := dataset[trainSize:]
 
-	// Create optimizer with fast mode for better compatibility test performance
-	optimizer := optimizers.NewSIMBA(
-		optimizers.WithSIMBABatchSize(batchSize),
-		optimizers.WithSIMBAMaxSteps(maxSteps),
-		optimizers.WithSIMBANumCandidates(4),
-		optimizers.WithSamplingTemperature(0.2),
-		optimizers.WithFastMode(true), // Enable fast mode for compatibility tests
-	)
+	optimizer := newComparisonSIMBA(batchSize, maxSteps)
+	config := optimizer.GetConfig()
 
 	// Compile program
 	startTime := time.Now()
@@ -713,13 +707,27 @@ func (oc *OptimizerComparison) TestSIMBA(ctx context.Context, dataset []core.Exa
 		"average_score":    avgScore,
 		"output_contract":  counts.report(),
 		"total_examples":   len(valset),
-		"batch_size":       batchSize,
-		"max_steps":        maxSteps,
-		"demonstrations":   oc.extractDemonstrations(optimizedProgram),
+		// The settings SIMBA ran with, not the ones requested.
+		"batch_size":           config.BatchSize,
+		"max_steps":            config.MaxSteps,
+		"num_candidates":       config.NumCandidates,
+		"sampling_temperature": config.SamplingTemperature,
+		"demonstrations":       oc.extractDemonstrations(optimizedProgram),
 	}
 
 	log.Printf("SIMBA results: %+v", results)
 	return optimizedProgram, results
+}
+
+// newComparisonSIMBA builds the SIMBA the comparison runs with the settings the
+// Python side uses; each means what it means in DSPy 3.5.0.
+func newComparisonSIMBA(batchSize, maxSteps int) *optimizers.SIMBA {
+	return optimizers.NewSIMBA(
+		optimizers.WithSIMBABatchSize(batchSize),
+		optimizers.WithSIMBAMaxSteps(maxSteps),
+		optimizers.WithSIMBANumCandidates(4),
+		optimizers.WithSamplingTemperature(0.2),
+	)
 }
 
 func (oc *OptimizerComparison) TestGEPA(ctx context.Context, dataset []core.Example, maxGenerations int) (core.Program, map[string]interface{}) {

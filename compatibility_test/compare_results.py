@@ -12,8 +12,45 @@ Analyzes and compares the results from both Python DSPy and Go dspy-go implement
 """
 
 import json
+import math
 import sys
 from typing import Dict, Any, Optional
+
+
+# Held-out scores closer than this count as similar, everywhere in the report.
+SCORE_TOLERANCE = 0.1
+
+# Settings each run must report, with equal values on both sides. These are the
+# keys dspy_comparison.py and go_comparison.go emit for each optimizer.
+CONFIG_KEYS = {
+    "bootstrap_fewshot": ["max_bootstrapped_demos"],
+    "mipro": ["num_trials", "max_bootstrapped_demos"],
+    "simba": ["batch_size", "max_steps", "num_candidates", "sampling_temperature"],
+}
+
+
+def record_problems(side: str, record: Any) -> list:
+    """Why a run's record cannot be compared, or an empty list."""
+    if not isinstance(record, dict) or not record:
+        return [f"{side}: no result"]
+    problems = []
+    if "error" in record:
+        problems.append(f"{side}: run failed: {record['error']}")
+    score = record.get("average_score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        problems.append(f"{side}: average_score is missing or not a finite number: {score!r}")
+    return problems
+
+
+def score_diff(py: Any, go: Any) -> Optional[float]:
+    """Go's score minus Python's, or None when either record is unusable."""
+    if record_problems("python", py) or record_problems("go", go):
+        return None
+    return go["average_score"] - py["average_score"]
+
+
+def show(value: Any, suffix: str = "") -> str:
+    return f"{value:.3f}{suffix}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "N/A"
 
 
 class ResultsComparator:
@@ -35,6 +72,28 @@ class ResultsComparator:
             print(f"Error: {filename} contains invalid JSON")
             return None
 
+    @staticmethod
+    def _compatibility(py: Dict[str, Any], go: Dict[str, Any], config_keys: list) -> Dict[str, Any]:
+        """Derive compatibility from what both runs report instead of asserting it.
+
+        A failed run, a missing or non-finite score, or a setting that either
+        side omits makes the pair incompatible: nothing shows they agree.
+        """
+        problems = record_problems("python", py) + record_problems("go", go)
+        py, go = py if isinstance(py, dict) else {}, go if isinstance(go, dict) else {}
+        mismatches = {
+            key: {"python": py.get(key), "go": go.get(key)}
+            for key in config_keys
+            if key not in py or key not in go or py[key] != go[key]
+        }
+        score_similar = not problems and abs(go["average_score"] - py["average_score"]) < SCORE_TOLERANCE
+        return {
+            "problems": problems,
+            "score_similar": score_similar,
+            "config_matches": not mismatches,
+            "config_mismatches": mismatches,
+        }
+
     def compare_bootstrap_fewshot(self) -> Dict[str, Any]:
         """Compare BootstrapFewShot results between implementations"""
         if not self.python_results or not self.go_results:
@@ -45,28 +104,24 @@ class ResultsComparator:
 
         comparison = {
             "python": {
-                "average_score": py_bootstrap.get("average_score", 0),
+                "average_score": py_bootstrap.get("average_score"),
                 "compilation_time": py_bootstrap.get("compilation_time", 0),
                 "demonstrations": len(py_bootstrap.get("demonstrations", [])),
                 "max_bootstrapped_demos": py_bootstrap.get("max_bootstrapped_demos", 0),
                 "max_labeled_demos": py_bootstrap.get("max_labeled_demos", 0),
             },
             "go": {
-                "average_score": go_bootstrap.get("average_score", 0),
+                "average_score": go_bootstrap.get("average_score"),
                 "compilation_time": go_bootstrap.get("compilation_time", 0),
                 "demonstrations": len(go_bootstrap.get("demonstrations", [])),
                 "max_bootstrapped_demos": go_bootstrap.get("max_bootstrapped_demos", 0),
             },
             "differences": {
-                "score_diff": go_bootstrap.get("average_score", 0) - py_bootstrap.get("average_score", 0),
+                "score_diff": score_diff(py_bootstrap, go_bootstrap),
                 "time_diff": go_bootstrap.get("compilation_time", 0) - py_bootstrap.get("compilation_time", 0),
                 "demo_count_diff": len(go_bootstrap.get("demonstrations", [])) - len(py_bootstrap.get("demonstrations", [])),
             },
-            "compatibility": {
-                "score_similar": abs(go_bootstrap.get("average_score", 0) - py_bootstrap.get("average_score", 0)) < 0.1,
-                "api_compatible": True,  # Both have same expected parameters
-                "behavior_similar": True,  # Both use similar bootstrapping logic
-            }
+            "compatibility": self._compatibility(py_bootstrap, go_bootstrap, CONFIG_KEYS["bootstrap_fewshot"]),
         }
 
         return comparison
@@ -81,7 +136,7 @@ class ResultsComparator:
 
         comparison = {
             "python": {
-                "average_score": py_mipro.get("average_score", 0),
+                "average_score": py_mipro.get("average_score"),
                 "compilation_time": py_mipro.get("compilation_time", 0),
                 "demonstrations": len(py_mipro.get("demonstrations", [])),
                 "num_trials": py_mipro.get("num_trials", 0),
@@ -89,22 +144,18 @@ class ResultsComparator:
                 "max_labeled_demos": py_mipro.get("max_labeled_demos", 0),
             },
             "go": {
-                "average_score": go_mipro.get("average_score", 0),
+                "average_score": go_mipro.get("average_score"),
                 "compilation_time": go_mipro.get("compilation_time", 0),
                 "demonstrations": len(go_mipro.get("demonstrations", [])),
                 "num_trials": go_mipro.get("num_trials", 0),
                 "max_bootstrapped_demos": go_mipro.get("max_bootstrapped_demos", 0),
             },
             "differences": {
-                "score_diff": go_mipro.get("average_score", 0) - py_mipro.get("average_score", 0),
+                "score_diff": score_diff(py_mipro, go_mipro),
                 "time_diff": go_mipro.get("compilation_time", 0) - py_mipro.get("compilation_time", 0),
                 "demo_count_diff": len(go_mipro.get("demonstrations", [])) - len(py_mipro.get("demonstrations", [])),
             },
-            "compatibility": {
-                "score_similar": abs(go_mipro.get("average_score", 0) - py_mipro.get("average_score", 0)) < 0.1,
-                "api_compatible": True,  # Both have similar parameters
-                "behavior_similar": True,  # Both use similar optimization logic
-            }
+            "compatibility": self._compatibility(py_mipro, go_mipro, CONFIG_KEYS["mipro"]),
         }
 
         return comparison
@@ -119,28 +170,30 @@ class ResultsComparator:
 
         comparison = {
             "python": {
-                "average_score": py_simba.get("average_score", 0),
+                "average_score": py_simba.get("average_score"),
                 "compilation_time": py_simba.get("compilation_time", 0),
                 "demonstrations": len(py_simba.get("demonstrations", [])),
                 "max_bootstrapped_demos": py_simba.get("max_bootstrapped_demos", 0),
                 "max_labeled_demos": py_simba.get("max_labeled_demos", 0),
             },
             "go": {
-                "average_score": go_simba.get("average_score", 0),
+                "average_score": go_simba.get("average_score"),
                 "compilation_time": go_simba.get("compilation_time", 0),
                 "demonstrations": len(go_simba.get("demonstrations", [])),
                 "max_bootstrapped_demos": go_simba.get("max_bootstrapped_demos", 0),
             },
             "differences": {
-                "score_diff": go_simba.get("average_score", 0) - py_simba.get("average_score", 0),
+                "score_diff": score_diff(py_simba, go_simba),
                 "time_diff": go_simba.get("compilation_time", 0) - py_simba.get("compilation_time", 0),
                 "demo_count_diff": len(go_simba.get("demonstrations", [])) - len(py_simba.get("demonstrations", [])),
             },
-            "compatibility": {
-                "score_similar": abs(go_simba.get("average_score", 0) - py_simba.get("average_score", 0)) < 0.1,
-                "api_compatible": True,  # Both have same expected parameters
-                "behavior_similar": True,  # Both use similar optimization logic
-            }
+            "compatibility": self._compatibility(py_simba, go_simba, CONFIG_KEYS["simba"]),
+            # Equal settings run the same search, not the same random draws.
+            # pkg/optimizers/testdata/simba_dspy350 records the decisions Go
+            # shares with DSPy 3.5.0 and the remaining differences.
+            "known_differences": [
+                "random draws differ; see pkg/optimizers/testdata/simba_dspy350/README.md for deliberate deviations",
+            ],
         }
 
         return comparison
@@ -152,28 +205,29 @@ class ResultsComparator:
         simba_comparison = self.compare_simba()
 
         # Overall compatibility assessment
+        # Only what these runs measure: matching reported settings and close
+        # held-out scores. API signatures and algorithm behavior are not
+        # measured here; SIMBA's are covered by the offline differential
+        # fixtures in pkg/optimizers/testdata/simba_dspy350.
+        def compatible(comparison: Dict[str, Any]) -> bool:
+            check = comparison.get("compatibility", {})
+            return bool(check.get("score_similar")) and bool(check.get("config_matches"))
+
+        comparisons = [bootstrap_comparison, mipro_comparison, simba_comparison]
         overall_compatibility = {
-            "bootstrap_fewshot_compatible": bootstrap_comparison.get("compatibility", {}).get("api_compatible", False),
-            "mipro_compatible": mipro_comparison.get("compatibility", {}).get("api_compatible", False),
-            "simba_compatible": simba_comparison.get("compatibility", {}).get("api_compatible", False),
-            "score_differences_acceptable": True,
-            "api_signatures_match": True,
-            "behavior_consistent": True,
+            "bootstrap_fewshot_compatible": compatible(bootstrap_comparison),
+            "mipro_compatible": compatible(mipro_comparison),
+            "simba_compatible": compatible(simba_comparison),
+            # The same criterion as each optimizer's score_similar.
+            "score_differences_acceptable": all(c.get("compatibility", {}).get("score_similar", False) for c in comparisons),
         }
-
-        # Check if score differences are within acceptable range
-        bootstrap_score_diff = abs(bootstrap_comparison.get("differences", {}).get("score_diff", 0))
-        mipro_score_diff = abs(mipro_comparison.get("differences", {}).get("score_diff", 0))
-        simba_score_diff = abs(simba_comparison.get("differences", {}).get("score_diff", 0))
-
-        if bootstrap_score_diff > 0.2 or mipro_score_diff > 0.2 or simba_score_diff > 0.2:
-            overall_compatibility["score_differences_acceptable"] = False
 
         report = {
             "compatibility_summary": overall_compatibility,
             "bootstrap_fewshot_comparison": bootstrap_comparison,
             "mipro_comparison": mipro_comparison,
             "simba_comparison": simba_comparison,
+            "not_measured": ["api_signatures", "algorithm_behavior"],
             "recommendations": self._generate_recommendations(bootstrap_comparison, mipro_comparison, simba_comparison),
         }
 
@@ -188,14 +242,12 @@ class ResultsComparator:
         }
 
         # Check for critical issues
-        if bootstrap_comp.get("differences", {}).get("score_diff", 0) > 0.3:
-            recommendations["critical_issues"].append("BootstrapFewShot score difference too large")
-
-        if mipro_comp.get("differences", {}).get("score_diff", 0) > 0.3:
-            recommendations["critical_issues"].append("MIPRO score difference too large")
-
-        if simba_comp.get("differences", {}).get("score_diff", 0) > 0.3:
-            recommendations["critical_issues"].append("SIMBA score difference too large")
+        for name, comp in [("BootstrapFewShot", bootstrap_comp), ("MIPRO", mipro_comp), ("SIMBA", simba_comp)]:
+            check = comp.get("compatibility", {})
+            for problem in check.get("problems", ["no comparison"] if "error" in comp else []):
+                recommendations["critical_issues"].append(f"{name} {problem}")
+            if not check.get("problems") and "error" not in comp and not check.get("score_similar"):
+                recommendations["critical_issues"].append(f"{name} score difference is not below {SCORE_TOLERANCE}")
 
         # Check for improvements
         if bootstrap_comp.get("go", {}).get("compilation_time", 0) > bootstrap_comp.get("python", {}).get("compilation_time", 0):
@@ -240,9 +292,9 @@ class ResultsComparator:
         print("-" * 35)
         bootstrap = report["bootstrap_fewshot_comparison"]
         if "error" not in bootstrap:
-            print(f"Python Score: {bootstrap['python']['average_score']:.3f}")
-            print(f"Go Score: {bootstrap['go']['average_score']:.3f}")
-            print(f"Difference: {bootstrap['differences']['score_diff']:.3f}")
+            print(f"Python Score: {show(bootstrap['python']['average_score'])}")
+            print(f"Go Score: {show(bootstrap['go']['average_score'])}")
+            print(f"Difference: {show(bootstrap['differences']['score_diff'])}")
             print(f"Python Time: {bootstrap['python']['compilation_time']:.2f}s")
             print(f"Go Time: {bootstrap['go']['compilation_time']:.2f}s")
             print(f"Time Difference: {bootstrap['differences']['time_diff']:.2f}s")
@@ -252,9 +304,9 @@ class ResultsComparator:
         print("-" * 20)
         mipro = report["mipro_comparison"]
         if "error" not in mipro:
-            print(f"Python Score: {mipro['python']['average_score']:.3f}")
-            print(f"Go Score: {mipro['go']['average_score']:.3f}")
-            print(f"Difference: {mipro['differences']['score_diff']:.3f}")
+            print(f"Python Score: {show(mipro['python']['average_score'])}")
+            print(f"Go Score: {show(mipro['go']['average_score'])}")
+            print(f"Difference: {show(mipro['differences']['score_diff'])}")
             print(f"Python Time: {mipro['python']['compilation_time']:.2f}s")
             print(f"Go Time: {mipro['go']['compilation_time']:.2f}s")
             print(f"Time Difference: {mipro['differences']['time_diff']:.2f}s")
@@ -264,9 +316,9 @@ class ResultsComparator:
         print("-" * 20)
         simba = report["simba_comparison"]
         if "error" not in simba:
-            print(f"Python Score: {simba['python']['average_score']:.3f}")
-            print(f"Go Score: {simba['go']['average_score']:.3f}")
-            print(f"Difference: {simba['differences']['score_diff']:.3f}")
+            print(f"Python Score: {show(simba['python']['average_score'])}")
+            print(f"Go Score: {show(simba['go']['average_score'])}")
+            print(f"Difference: {show(simba['differences']['score_diff'])}")
             print(f"Python Time: {simba['python']['compilation_time']:.2f}s")
             print(f"Go Time: {simba['go']['compilation_time']:.2f}s")
             print(f"Time Difference: {simba['differences']['time_diff']:.2f}s")
