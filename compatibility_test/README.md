@@ -17,6 +17,8 @@ This framework provides side-by-side comparison between the Python DSPy package 
 
 *Python times with caching enabled
 
+> **The SIMBA rows in both tables predate the current search.** The Go runs used a fast mode, since removed, that replaced the requested settings with batch 2, 3 steps, and 2 candidates. Go matches all 20 recorded offline decisions from DSPy 3.5.0. See [the comparison and its limits](../pkg/optimizers/testdata/simba_dspy350/README.md). Rerun the model comparison before quoting these numbers.
+
 #### Results Without Cache (Fair Comparison)
 | Optimizer | Python Score | Go Score | Score Diff | Time (Python) | Time (Go) | Time Ratio | Status |
 |-----------|--------------|----------|------------|---------------|-----------|-------------|--------|
@@ -99,11 +101,7 @@ All optimizers now use **matched configurations** between Python and Go implemen
 | GEPA | Python: `auto="light"`, Go: `max_generations=3`, 3/4 dataset split |
 
 ### Compatibility Summary
-- **Overall Status**: ✅ **COMPATIBLE**
-- **Score Differences**: ✅ **ACCEPTABLE** (all 0.20, within ≤0.2 threshold)
-- **API Signatures**: ✅ **MATCH**
-- **Behavior**: ✅ **CONSISTENT**
-- **Configuration Alignment**: ✅ **MATCHED**
+`compare_results.py` marks an optimizer compatible only when both runs report the same settings and held-out scores within 0.1. It does not measure API signatures or algorithm behavior. For SIMBA, the offline fixtures in `pkg/optimizers/testdata/simba_dspy350` record which decisions match DSPy 3.5.0 and which do not.
 
 ### Key Findings
 - Go implementation consistently scores 0.20 higher across all optimizers

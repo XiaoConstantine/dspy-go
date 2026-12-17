@@ -162,6 +162,24 @@ agent.Predict.SetDemos([]core.Example{{
 
 The text loop leaves the stored examples intact. The native tool-calling loop can still use task-only examples.
 
+### Migrate SIMBA to DSPy 3.5.0's search
+
+SIMBA now runs the search of DSPy 3.5.0's SIMBA and matches all 20 decisions recorded from it in `pkg/optimizers/testdata/simba_dspy350`. Each step runs every minibatch example `NumCandidates` times, builds up to `NumCandidates+1` demo or advice proposals from the examples whose runs differ most, and keeps the best on the minibatch. After the last step it scores the baseline and evenly spaced step winners on the full dataset and returns the best.
+
+- **`NumCandidates` now means DSPy's `num_candidates`:** rollouts per example and parent pool size, with up to one more proposal per step. It no longer counts the incumbent. The default of 6 now yields up to 7 proposals per step instead of 5, and values of 1 are valid.
+- **Removed options:** `WithFastMode`, `WithSIMBAStrategyMode`, `WithSIMBAStrategyRatio`, `WithSIMBADemoScoreThreshold`, `WithBucketSorting`, `WithBucketSortingCriteria`, and `WithBucketSortingWeights`, along with `WithPipelineProcessing` and `WithPipelineBufferSize`.
+- **Removed `SIMBAConfig` fields:** `IntrospectionFrequency`, `ConvergenceThreshold`, `MinImprovementRatio`, `MaxGoroutines`, `StrategyMode`, `StrategyRatio`, `DemoScoreThreshold`, `UseBucketSorting`, `BucketSortingCriteria`, `BucketSortingWeights`, `EarlyStoppingPatience`, `EarlyStoppingThreshold`, `FastMode`, `DisableTrajectoryTracking`, `DisableRuleGeneration`, `DisableInstructionPerturbation`, `UsePipelineProcessing`, and `PipelineBufferSize`. Delete their keys from saved JSON configs.
+- **Removed behavior:** temperature decay, 30% exploratory winners, instruction rewrites, introspection, early stopping, and scoring every winner on the full dataset during the search. Demos now need a score above the batch's 10th percentile rather than an absolute threshold, so a batch where every run scores the same adds none. `MaxDemos` sets how fast proposals drop demos rather than a hard cap; `0` disables demo proposals.
+- **Removed types:** `Trajectory`, `SIMBAPredictorTrace`, `CandidateResult`, `CandidateMetadata`, `IntrospectionResult`, `StrategyType`, `InstructionPerturbation`, and `RuleGeneration`. `SIMBAState` keeps `CurrentStep`, `BestScore`, `BestProgram`, `PerformanceLog`, and `StartTime`. Each `StepResult` reports the step's batch size, mean rollout score, proposal scores, and duration.
+
+During rollouts, `Predict` applies temperature 1 and rollout IDs 0 to `NumCandidates-1` over module defaults, including on nested predictors. **Explicit per-call options take precedence.** For example, `Refine` keeps its per-attempt temperature and still receives the rollout ID. Direct LLM calls that bypass `Predict` keep their own settings. Proposals and final validation run at deployment settings. Rollout IDs repeat every step, as in DSPy, so a cache can replay the same samples for the same prompt.
+
+For advice, configure a teacher or default LLM. Without one, SIMBA warns that advice is unavailable. If you disable demos with `WithSIMBAMaxDemos(0)`, search requires that model and returns an error before the first rollout if it is missing.
+
+**Remove `WithSIMBAEvalPolicy`, `SIMBAConfig.EvalPolicy`, and the saved `eval_policy` key.** A negative, NaN, or infinite score returned without an error stops compilation. If a judge cannot score an example, return an error from `core.Scorer` instead. SIMBA logs failure counts by phase and excludes failed rollouts from demos, feedback, and percentiles. When ranking programs, a failure counts as zero in the full denominator. A valid zero can win. A proposal or finalist with no valid scores cannot. A step with no eligible proposal contributes no winner and the search continues.
+
+If an entire rollout step fails or no finalist can be scored, SIMBA returns the original program and wraps the underlying error. Cancellation returns the context error and the best completed full-dataset result so far, or the original if none completed. See the [DSPy comparison](pkg/optimizers/testdata/simba_dspy350/README.md) for the scope of the offline checks and differences in model handling.
+
 ### Expose the predictors your program calls
 
 - For one module, use `core.NewProgramFromModule("qa", predict)`. For custom control flow, use `core.NewProgramWithForwardFactory` and call the modules provided to the factory. A closure passed to `core.NewProgram` keeps calling the originals after cloning, so optimizers reject it.

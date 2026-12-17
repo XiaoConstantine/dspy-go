@@ -361,27 +361,26 @@ optimizers.WithMode(optimizers.HeavyMode)
 
 ## SIMBA - Stochastic Introspective Mini-Batch Ascent
 
-**Introspective learning** with self-analysis. SIMBA learns from its own optimization process.
+**Learns from its own run-to-run variance.** Go's SIMBA runs the search of DSPy 3.5.0's SIMBA.
 
-### What Makes SIMBA Special?
+### How SIMBA Works
 
-- 🧠 **Introspection**: Analyzes its own optimization progress
-- 📦 **Mini-Batch**: Stochastic optimization for efficiency
-- 📈 **Adaptive**: Adjusts strategy based on progress
-- 💡 **Insights**: Provides detailed learning analysis
+- 🎲 **Rollouts**: Runs each minibatch example `NumCandidates` times on sampled parents. `Predict` applies temperature 1 and a rollout ID over module defaults. Explicit per-call options win, so `Refine` keeps its per-attempt temperature. Direct LLM calls keep their own settings.
+- 🔍 **Contrast**: Starts from the examples whose runs differ most
+- 🛠️ **Proposals**: Adds the best run's predictor calls as demos, or asks the model to contrast the best and worst runs and appends its advice to each predictor
+- ✅ **Validation**: Scores the original and evenly spaced step winners on the full training set and returns the best
+
+Configure a teacher or default LLM for advice. Without one, SIMBA warns and can still learn from demos. A search with `WithSIMBAMaxDemos(0)` requires the model because advice is the only remaining strategy.
 
 ### When to Use SIMBA
 
 ✅ **Perfect for:**
-- Complex reasoning tasks
-- When you want insights into the optimization process
-- Iterative improvement workflows
-- Research and experimentation
+- Multi-predictor programs whose runs vary from sample to sample
+- Learning demos and per-predictor advice from the program's own successes
 
 ❌ **Avoid for:**
-- Simple tasks
-- Very limited compute
-- Need for speed over quality
+- Deterministic models or tasks where every run scores the same: SIMBA then has nothing to contrast
+- Very limited compute: each step makes `BatchSize × NumCandidates` rollouts
 
 ### SIMBA Example
 
@@ -397,10 +396,10 @@ import (
 func main() {
     // Create SIMBA optimizer
     simba := optimizers.NewSIMBA(
-        optimizers.WithSIMBABatchSize(8),            // Mini-batch size
-        optimizers.WithSIMBAMaxSteps(12),            // Max optimization steps
-        optimizers.WithSIMBANumCandidates(6),        // Candidates per iteration
-        optimizers.WithSamplingTemperature(0.2),     // Exploration vs exploitation
+        optimizers.WithSIMBABatchSize(8),        // Minibatch size
+        optimizers.WithSIMBAMaxSteps(12),        // Steps
+        optimizers.WithSIMBANumCandidates(6),    // Rollouts per example; up to 7 proposals per step
+        optimizers.WithSamplingTemperature(0.2), // Parent sampling temperature
     )
 
     // Optimize
@@ -409,20 +408,11 @@ func main() {
         log.Fatal(err)
     }
 
-    // Get introspective insights
     state := simba.GetState()
-    fmt.Printf("Steps completed: %d\n", state.CurrentStep)
-    fmt.Printf("Best score: %.3f\n", state.BestScore)
-
-    // View detailed analysis
-    for i, insight := range state.IntrospectionLog {
-        fmt.Printf("Insight %d: %s\n", i+1, insight)
+    fmt.Printf("Best full training-set score: %.3f\n", state.BestScore)
+    for _, step := range state.PerformanceLog {
+        fmt.Printf("Step %d: rollout mean %.3f, proposal scores %v\n", step.Step, step.RolloutScore, step.CandidateScores)
     }
-
-    // Example insights SIMBA might provide:
-    // - "Longer instructions improved performance by 15%"
-    // - "Adding context examples reduced errors in edge cases"
-    // - "Temperature 0.7 balanced creativity and accuracy"
 }
 ```
 
@@ -533,7 +523,7 @@ Multiple modules? → YES → Use COPRO
     ↓ NO
 Need multi-objective? → YES → Use GEPA
     ↓ NO
-Want introspection? → YES → Use SIMBA
+Want demos and advice from varied runs? → YES → Use SIMBA
     ↓ NO
 Use MIPRO (default choice)
 ```
@@ -604,7 +594,7 @@ scorer := core.MetricScorer(metrics.ExactMatch)
 | GEPA | Counts as zero and is scored again the next time its candidate is evaluated |
 | COPRO | Counts as zero |
 | MIPRO | Counts as zero in a minibatch; a full evaluation returns the error |
-| SIMBA | The candidate is rejected |
+| SIMBA | Excludes failed rollouts from learning. Counts failures as zero when ranking programs and skips programs with no successful scores. Logs failure counts by phase. |
 | BootstrapFewShot | The prediction is not kept as a demonstration |
 
 ### Legacy Metrics

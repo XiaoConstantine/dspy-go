@@ -26,7 +26,7 @@
 //     * BootstrapFewShot: Automatically selects high-quality examples for few-shot learning
 //     * MIPRO: Multi-step interactive prompt optimization
 //     * Copro: Collaborative prompt optimization
-//     * SIMBA: Stochastic Introspective Mini-Batch Ascent with self-analysis
+//     * SIMBA: Stochastic Introspective Mini-Batch Ascent, learning demos and advice from varied runs
 //     * GEPA: Generative Evolutionary Prompt Adaptation with metric-driven Pareto selection,
 //       minibatch reflection, retained parents, and a metric-call budget
 //     * TPE: Tree-structured Parzen Estimator for Bayesian optimization
