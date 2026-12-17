@@ -1,0 +1,356 @@
+{
+  "dspy_version": "3.5.0",
+  "facts": [
+    {
+      "id": "parent_pool_top_k_plus_baseline",
+      "behavior": "parent sampling",
+      "description": "Candidate parents: the k best mean scores, with the baseline replacing the last.",
+      "inputs": {
+        "scores": [
+          [],
+          [
+            0.9
+          ],
+          [
+            0.5
+          ],
+          [
+            0.7
+          ],
+          [
+            0.95
+          ],
+          [
+            0.2
+          ],
+          [
+            0.8
+          ]
+        ],
+        "k": 3
+      },
+      "python": [
+        4,
+        1,
+        0
+      ]
+    },
+    {
+      "id": "parent_sampling_probabilities",
+      "behavior": "parent sampling",
+      "description": "Probability of each parent for mean scores 0.95, 0.9, and the baseline's 0 at temperature 0.2.",
+      "inputs": {
+        "scores": [
+          0.95,
+          0.9,
+          0.0
+        ],
+        "temperature": 0.2,
+        "tolerance": 0.01
+      },
+      "python": [
+        0.55945543288811,
+        0.43570432922681224,
+        0.004840237885077843
+      ]
+    },
+    {
+      "id": "parent_temperature_by_step",
+      "behavior": "parent sampling",
+      "description": "Softmax temperature used to sample parents in steps 0, 1, and 2 with the default 0.2.",
+      "inputs": {
+        "temperature": 0.2,
+        "steps": 3
+      },
+      "python": [
+        0.2,
+        0.2,
+        0.2
+      ]
+    },
+    {
+      "id": "baseline_search_score",
+      "behavior": "parent sampling",
+      "description": "Score the baseline has as a parent after step 0, when its real mean is that of TABLE column 0.",
+      "inputs": {
+        "table": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            1,
+            1,
+            0
+          ],
+          [
+            0.5,
+            0.5,
+            0.5
+          ],
+          [
+            1,
+            0.5,
+            0
+          ],
+          [
+            0.8,
+            0.2,
+            0.2
+          ],
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      },
+      "python": 0.0
+    },
+    {
+      "id": "bucket_order",
+      "behavior": "evidence and buckets",
+      "description": "Example order of the step's buckets: max-to-min gap, then max, then max-to-average gap, descending.",
+      "inputs": {
+        "table": [
+          [
+            1,
+            0,
+            0
+          ],
+          [
+            1,
+            1,
+            0
+          ],
+          [
+            0.5,
+            0.5,
+            0.5
+          ],
+          [
+            1,
+            0.5,
+            0
+          ],
+          [
+            0.8,
+            0.2,
+            0.2
+          ],
+          [
+            0,
+            0,
+            0
+          ]
+        ]
+      },
+      "python": [
+        0,
+        3,
+        1,
+        4,
+        2,
+        5
+      ]
+    },
+    {
+      "id": "programs_registered_one_step",
+      "behavior": "candidate registration",
+      "description": "Programs added to the parent pool by one step with num_candidates=3.",
+      "inputs": {
+        "num_candidates": 3,
+        "batch_size": 6
+      },
+      "python": 4
+    },
+    {
+      "id": "program_runs_one_step",
+      "behavior": "evidence and buckets",
+      "description": "Program executions in a one-step compile: evidence, candidates, final validation.",
+      "inputs": {
+        "num_candidates": 3,
+        "batch_size": 6,
+        "trainset": 6
+      },
+      "python": 54
+    },
+    {
+      "id": "demo_gate_below_absolute_threshold",
+      "behavior": "percentile gates",
+      "description": "A demo from a 0.3-score trace when the batch's 10th percentile is 0.2.",
+      "inputs": {
+        "good": 0.3,
+        "bad": 0.0,
+        "p10": 0.2,
+        "p90": 0.9
+      },
+      "python": true
+    },
+    {
+      "id": "demo_gate_at_batch_10th_percentile",
+      "behavior": "percentile gates",
+      "description": "A demo from a 1.0-score trace when the batch's 10th percentile is also 1.0.",
+      "inputs": {
+        "good": 1.0,
+        "bad": 0.0,
+        "p10": 1.0,
+        "p90": 1.0
+      },
+      "python": false
+    },
+    {
+      "id": "rule_gate_contrast",
+      "behavior": "percentile gates",
+      "description": "Feedback from a 1.0 and a 0.0 trace of one example.",
+      "inputs": {
+        "good": 1.0,
+        "bad": 0.0,
+        "p10": 0.0,
+        "p90": 1.0
+      },
+      "python": true
+    },
+    {
+      "id": "rule_gate_equal_scores",
+      "behavior": "percentile gates",
+      "description": "Feedback from two 0.5 traces of one example (no gap).",
+      "inputs": {
+        "good": 0.5,
+        "bad": 0.5,
+        "p10": 0.2,
+        "p90": 0.9
+      },
+      "python": true
+    },
+    {
+      "id": "rule_gate_bad_at_batch_90th_percentile",
+      "behavior": "percentile gates",
+      "description": "Feedback when the worse trace (0.95) is above the batch's 90th percentile.",
+      "inputs": {
+        "good": 1.0,
+        "bad": 0.95,
+        "p10": 0.0,
+        "p90": 0.9
+      },
+      "python": false
+    },
+    {
+      "id": "demos_dropped_at_cap",
+      "behavior": "demo removal",
+      "description": "A proposal from predictors holding max_demos=4 demos always loses at least one.",
+      "inputs": {
+        "max_demos": 4,
+        "demos": 4
+      },
+      "python": true
+    },
+    {
+      "id": "mean_demos_removed_below_cap",
+      "behavior": "demo removal",
+      "description": "Mean demos a predictor holding 2 of max_demos=4 loses per proposal, over 400 observations.",
+      "inputs": {
+        "max_demos": 4,
+        "demos": 2
+      },
+      "python": 0.425
+    },
+    {
+      "id": "demos_dropped_when_max_demos_zero",
+      "behavior": "demo removal",
+      "description": "Proposals still lose demos when max_demos=0 (DSPy then divides by 3).",
+      "inputs": {
+        "max_demos": 0,
+        "demos": 3
+      },
+      "python": true
+    },
+    {
+      "id": "demo_per_predictor_from_last_call",
+      "behavior": "predictor-local generation",
+      "description": "Demos appended for a trace with two calls of first, one of second, and none of third.",
+      "inputs": {
+        "trace": [
+          [
+            "first",
+            "a",
+            "1"
+          ],
+          [
+            "first",
+            "b",
+            "2"
+          ],
+          [
+            "second",
+            "c",
+            "3"
+          ]
+        ]
+      },
+      "python": {
+        "first": [
+          {
+            "q": "b",
+            "a": "2"
+          }
+        ],
+        "second": [
+          {
+            "q": "c",
+            "a": "3"
+          }
+        ],
+        "third": []
+      }
+    },
+    {
+      "id": "rule_predictors_rewritten",
+      "behavior": "predictor-local generation",
+      "description": "Predictors whose instructions change when feedback names first and second.",
+      "inputs": {
+        "good": 1.0,
+        "bad": 0.0
+      },
+      "python": 2
+    },
+    {
+      "id": "two_minibatches_cover_trainset",
+      "behavior": "minibatch selection",
+      "description": "Two steps with batch size 4 see all 8 examples, for every seed tried.",
+      "inputs": {
+        "trainset": 8,
+        "batch_size": 4,
+        "seeds": 20
+      },
+      "python": true
+    },
+    {
+      "id": "minibatch_winner_is_argmax",
+      "behavior": "terminal selection",
+      "description": "Each step's winner is the proposal with the highest minibatch score.",
+      "inputs": {
+        "steps": 4
+      },
+      "python": true
+    },
+    {
+      "id": "validated_winner_steps",
+      "behavior": "terminal selection",
+      "description": "Programs scored on the whole trainset in an 8-step compile: the baseline or the step whose minibatch winner it is.",
+      "inputs": {
+        "steps": 8,
+        "num_candidates": 3,
+        "trainset": 6,
+        "batch_size": 3
+      },
+      "python": [
+        "baseline",
+        2,
+        4,
+        7
+      ]
+    }
+  ]
+}
