@@ -254,6 +254,10 @@ type GenerateOptions struct {
 	PresencePenalty  float64
 	FrequencyPenalty float64
 	Stop             []string
+	// RolloutID separates otherwise identical requests in every cache layer
+	// without reaching the provider. Nil means no rollout identity, so an
+	// untagged request keeps its cache key and differs from rollout 0.
+	RolloutID *int `json:",omitempty"`
 }
 
 type EmbeddingOptions struct {
@@ -308,6 +312,16 @@ func WithTemperature(t float64) GenerateOption {
 	return func(o *GenerateOptions) {
 		o.Temperature = t
 		o.TemperatureSet = true
+	}
+}
+
+// WithRolloutID marks a request as one of several independent trials, like
+// DSPy's rollout_id, which starts at 0. Requests that differ only in rollout ID,
+// including an untagged request and rollout 0, get separate raw,
+// validated-output, and module cache entries; repeating an ID replays its entry.
+func WithRolloutID(id int) GenerateOption {
+	return func(o *GenerateOptions) {
+		o.RolloutID = &id
 	}
 }
 

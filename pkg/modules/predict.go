@@ -13,6 +13,7 @@ import (
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	"github.com/XiaoConstantine/dspy-go/pkg/interceptors"
 	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
+	"github.com/XiaoConstantine/dspy-go/pkg/internal/rollout"
 	"github.com/XiaoConstantine/dspy-go/pkg/internal/schema"
 	"github.com/XiaoConstantine/dspy-go/pkg/logging"
 
@@ -217,6 +218,11 @@ func (p *Predict) runPrediction(ctx context.Context, inputs map[string]any, modu
 }, next core.ModuleHandler, chain []core.ModuleInterceptor, opts ...core.Option) (outputs map[string]any, err error) {
 	if record := predtrace.Record(ctx, p, module, inputs); record != nil {
 		defer func() { record(outputs, err) }()
+	}
+	// An optimizer trial overrides the module's defaults, but not this call's
+	// options, and reaches every cache key through the call options.
+	if trial := rollout.Option(ctx); trial != nil {
+		opts = append([]core.Option{trial}, opts...)
 	}
 	if chain == nil {
 		chain = p.GetInterceptors()

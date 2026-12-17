@@ -9,11 +9,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/XiaoConstantine/dspy-go/pkg/adapters"
 	"github.com/XiaoConstantine/dspy-go/pkg/cache"
 	"github.com/XiaoConstantine/dspy-go/pkg/core"
 	dspyerrors "github.com/XiaoConstantine/dspy-go/pkg/errors"
+	"github.com/XiaoConstantine/dspy-go/pkg/interceptors"
 	"github.com/XiaoConstantine/dspy-go/pkg/internal/predtrace"
 	"github.com/XiaoConstantine/dspy-go/pkg/tools"
 	models "github.com/XiaoConstantine/mcp-go/pkg/model"
@@ -32,9 +34,8 @@ type replyLLM struct {
 }
 
 func newReplyLLM(t *testing.T, replies ...string) *replyLLM {
-	// The model ID is unique per test, so tests that wrap the model in the
-	// process-wide reply cache never share entries.
-	return &replyLLM{id: t.Name(), replies: replies}
+	// The process-wide reply cache outlives each test run under -count.
+	return &replyLLM{id: t.TempDir(), replies: replies}
 }
 
 func (m *replyLLM) ModelID() string      { return m.id }
@@ -167,6 +168,68 @@ func TestPredictWithAdapter_BypassesTheRawReplyCache(t *testing.T) {
 		require.NoError(t, err)
 	}
 	assert.Equal(t, 4, llm.calls(), "the second identical call is served from the cache")
+}
+
+// Repeated stochastic trials, like DSPy's rollout_id (which starts at 0), must
+// reach the model once per rollout in every cache layer, apart from untagged
+// requests, and repeating a rollout must replay it.
+func TestPredict_RolloutIDSeparatesCachedTrials(t *testing.T) {
+	t.Setenv("DSPY_CACHE_ENABLED", "true")
+	t.Setenv("DSPY_CACHE_TYPE", "memory")
+
+	answers := []string{"Sales", "Billing", "Support"}
+	for _, layer := range []string{"raw", "json", "xml", "module"} {
+		t.Run(layer, func(t *testing.T) {
+			var replies []string
+			for _, answer := range answers {
+				replies = append(replies, map[string]string{
+					"json": `{"answer":"` + answer + `"}`,
+					"xml":  "<answer>" + answer + "</answer>",
+				}[layer])
+				if layer == "raw" || layer == "module" {
+					replies[len(replies)-1] = "answer: " + answer
+				}
+			}
+			predict := NewPredict(qaSignature("answer")).WithTextOutput()
+			switch layer {
+			case "json":
+				predict.WithAdapter(adapters.NewJSONAdapter())
+			case "xml":
+				predict.WithAdapter(adapters.NewXMLAdapter())
+			case "module":
+				store := interceptors.NewMemoryCache()
+				defer store.Stop()
+				predict.SetInterceptors([]core.ModuleInterceptor{interceptors.CachingModuleInterceptor(store, time.Hour)})
+			}
+			model := newReplyLLM(t, replies...)
+			if layer == "module" {
+				predict.SetLLM(model)
+			} else {
+				cached := cache.WrapWithCache(model, nil)
+				require.IsType(t, &cache.CachedLLM{}, cached)
+				predict.SetLLM(cached)
+			}
+
+			// rollout is nil for an untagged request.
+			answer := func(rollout *int) any {
+				t.Helper()
+				options := []core.GenerateOption{core.WithTemperature(1)}
+				if rollout != nil {
+					options = append(options, core.WithRolloutID(*rollout))
+				}
+				outputs, err := predict.Process(context.Background(), question, core.WithGenerateOptions(options...))
+				require.NoError(t, err)
+				return outputs["answer"]
+			}
+			zero, one := 0, 1
+			for round := range 2 {
+				assert.Equal(t, "Sales", answer(nil), "untagged, round %d", round)
+				assert.Equal(t, "Billing", answer(&zero), "rollout 0 is not an untagged request, round %d", round)
+				assert.Equal(t, "Support", answer(&one), "rollout 1, round %d", round)
+			}
+			assert.Equal(t, 3, model.calls(), "the second round replays every entry")
+		})
+	}
 }
 
 func TestPredictAdapter_IsSavedOnlyWhenChosen(t *testing.T) {
